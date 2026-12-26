@@ -163,7 +163,14 @@ pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp{}", TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+    // The process id is in the name because two instances of the app share one
+    // data folder: the counter alone restarts at 0 in each of them, so both could
+    // write the same temp file and rename one onto the other's accounts.
+    let tmp = path.with_extension(format!(
+        "{}.tmp{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
 
     let written = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
