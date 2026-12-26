@@ -335,9 +335,12 @@ async function openDataDirPicker() {
 }
 
 async function saveDataDirChoice() {
-  await saveDataDirAsk();
   const typed = document.getElementById('dd-path');
+  // chooseDataDir saves the tick itself; doing it here too wrote settings.json
+  // twice in a row, and the second write is the one that can be cut off by the
+  // restart that follows.
   if (typed && typed.value.trim()) { chooseDataDir(typed.value.trim()); return; }
+  await saveDataDirAsk();
   closeModal('m-datadir');
   init();
 }
@@ -4602,6 +4605,13 @@ let _ghView = []; // indices into _genHistory that match the search
 // rows say what it is instead of printing that text as if it were a password.
 function ghLocked(v) { return /^(gs|gcm|cbc|safe2):/.test(String(v || '')); }
 
+// True when the row still has a way in: a password this machine can read, or a
+// cookie it can read. Adding checks both because a provider can hand back a
+// cookie without a password, and then the cookie is the only route.
+function ghUsable(h) {
+  return !!((h.username && h.password && !ghLocked(h.password)) || (h.cookie && !ghLocked(h.cookie)));
+}
+
 function ghRow(i, isNew) {
   const h = _genHistory[i];
   const row = document.createElement('div');
@@ -4685,6 +4695,12 @@ document.getElementById('gen-history-list')?.addEventListener('click', e => {
 function genHistCopy(i) {
   const h = _genHistory[i];
   if (!h) return;
+  // A locked password copied out looks like a password and is not one, so the
+  // paste fails somewhere else with no clue where. The name is still real.
+  if (ghLocked(h.password)) {
+    navigator.clipboard.writeText(h.username).then(() => toast('Copied the name only - that password was saved with a different key', ''));
+    return;
+  }
   navigator.clipboard.writeText(h.username + ':' + h.password).then(() => toast('Copied ' + h.username, 'ok'));
 }
 
@@ -4725,9 +4741,9 @@ async function _genImportAccount(g) {
 async function genHistAdd(i, btn) {
   const h = _genHistory[i];
   if (!h) return;
-  // Trying to sign in with unreadable text only wastes a Roblox login attempt and
-  // says "Login failed", which points at the wrong thing.
-  if (ghLocked(h.password)) { toast('That password was saved with a different key, so it cannot be used. Open the folder from the PC or login that saved it.', 'err'); return; }
+  // Signing in with unreadable text only wastes a Roblox login attempt and says
+  // "Login failed", which points at the wrong thing.
+  if (!ghUsable(h)) { toast('This saved login was locked with a different key, so this PC cannot read it. Open the folder from the PC or login that saved it.', 'err'); return; }
   if (btn) btn.disabled = true;
   try {
     const a = await _genImportAccount(h);

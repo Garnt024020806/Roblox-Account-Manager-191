@@ -60,6 +60,36 @@ A second pass (three read-only audits plus a re-read of the whole flow) fixed, o
   do about it (`flagInvalidCookies`).
 - Ctrl+N could open the add-account modal over the folder gate.
 
+A third pass ran the real frontend in a browser (`scratch-vanta-js/uiharness`, the shipped `index.html`
+and `renderer.js` with only `tauri-bridge.js` swapped for a stand-in that answers `window.api`), which
+found what reading had not:
+
+- **choosing a folder wrote `settings.json` twice.** `saveDataDirChoice` saved the "ask every start"
+  tick and then called `chooseDataDir`, which saved it again — two writes back to back, right before a
+  restart. The tick is now saved once per route: by `chooseDataDir` when a path was typed, by
+  `saveDataDirChoice` when it just closes.
+- **the copy button in the account history copied sealed text as if it were a password.** A row whose
+  password this machine cannot open now copies the name only and says so. The same guard covers
+  "sign in and add": it is refused only when *both* ways in are unreadable, so a row that has a usable
+  cookie still works (the check had been password-only).
+- Verified by clicking, not by reading: the gate opens for a fresh install, an unplugged stick (naming
+  the missing folder in red) and a ticked "ask every start"; it stays closed for a recorded folder and
+  for a stick with `data` beside the exe; the drive chip fills the path box; backdrop/Escape/Ctrl+N
+  cannot dismiss it; a backend refusal appears in the modal and leaves it open; Clear data names the
+  copy folder it made and puts its button back on a refusal; a locked history row shows the chip and no
+  peek button; an all-cookies-corrupt folder logs the one plain line.
+
+## Open decisions from that pass (need Garnt, both pre-existing)
+
+- `skipEnc()` and the `#enc-skip` lookup have no button in `m-enc`, so the function can never run. Either
+  the "keep going without a key" button was dropped on purpose (the modal does offer Clear data) or it
+  needs its markup back.
+- The auto-trim countdown is fully written and styled (`paintTrimTimer`, `.strip-timer`, `.strip-timer b`,
+  the 1s tick) but `#strip-trim-left` / `#strip-trim-timer` were never added to the accounts strip, so it
+  has never shown. `git log -S` puts this in the first commit of the snapshot. Adding two elements to the
+  strip header, or deleting the dead code.
+- `genHistCopy` on an entry with no password copies `name:` with the colon.
+
 Left as-is after the same pass, deliberately:
 
 - The other synchronous commands that touch the disk (`settings_save`, `roblox_list_installs`, the
@@ -77,7 +107,14 @@ Left as-is after the same pass, deliberately:
 
 The Rust toolchain (cargo 1.101 + MSVC Build Tools) was installed on 2026-12-26 so this could actually
 be compiled and run. `node --check` passes on all three files in `src/`, and the startup gate plus the
-cookie paste path have logic tests in `scratch-vanta-js/` (outside the repo).
+cookie paste path have logic tests in `scratch-vanta-js/` (outside the repo), next to the browser harness
+described above. Frontend changes only reach the exe through a rebuild, because `frontendDist: "../src"`
+is embedded at compile time; the assets are stored compressed, so a text search of the binary proves
+nothing about which version went in — the build is matched by its timestamps.
+
+Still never exercised: a real painted window (pointer clicks land only after the panel is visible), an
+actual stalled download, a disk that refuses the wipe copy, and a folder switch on a machine with
+Roblox clients running.
 
 The checkboxes below are **not** ticked, because nothing here has been compiled or run: this machine
 has no `cargo` and no MSVC linker, so `cargo test`, `cargo clippy`, `cargo build` and every manual
