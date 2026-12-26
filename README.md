@@ -11,8 +11,8 @@ Launch, line up and tune every client from one dashboard.
 
 <br>
 
-[![Download](https://img.shields.io/badge/Download-latest%20release-F5F5F7?style=for-the-badge&logo=github&logoColor=111113&labelColor=26262B)](https://github.com/PookiePepelsss/Vanta-Manager/releases)
-[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/PookiePepelsss/Vanta-Manager/releases)
+[![Download](https://img.shields.io/badge/Download-latest%20release-F5F5F7?style=for-the-badge&logo=github&logoColor=111113&labelColor=26262B)](https://github.com/Garnt024020806/Roblox-Account-Manager-191/releases)
+[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/Garnt024020806/Roblox-Account-Manager-191/releases)
 [![Built with Tauri](https://img.shields.io/badge/Tauri%202-Rust-24C8DB?style=for-the-badge&logo=tauri&logoColor=white)](https://tauri.app/)
 [![License](https://img.shields.io/badge/License-PolyForm%20Noncommercial-3DDC97?style=for-the-badge)](LICENSE)
 
@@ -31,13 +31,14 @@ Launch, line up and tune every client from one dashboard.
 - **Control each client.** Give every account its own FPS cap, graphics level and window mode.
 - **Headless clients.** Run alts with no window and no taskbar button, so they draw nothing.
 - **Built for farms.** Groups, auto-relaunch, anti-AFK and tiled windows keep a lot of clients manageable.
+- **Travels with you.** Put the exe on a USB stick and the accounts go with it, or pick any folder when it starts.
 - **Private.** Cookies are encrypted on your PC. Nothing is uploaded anywhere.
 
 <br>
 
 ## Quick start
 
-1. Download `VantaManager.exe` from [**Releases**](https://github.com/PookiePepelsss/Vanta-Manager/releases). It isn't code-signed, so Windows SmartScreen may ask you to confirm.
+1. Download `VantaManager.exe` from [**Releases**](https://github.com/Garnt024020806/Roblox-Account-Manager-191/releases). It isn't code-signed, so Windows SmartScreen may ask you to confirm.
 2. Run it, click **Add account**, and sign in through the Roblox window or paste a cookie.
 3. Press **Start** on as many accounts as you like.
 
@@ -48,11 +49,12 @@ Coming from MultiRoblox? Run the new exe and your accounts and settings are alre
 
 <br>
 
-You need the [Rust toolchain](https://rustup.rs) and Node.js.
+You need the [Rust toolchain](https://rustup.rs) with the MSVC C++ build tools. Node.js is not needed — the
+interface is plain files, so no npm install and no build step for it.
 
 ```bash
-git clone https://github.com/PookiePepelsss/Vanta-Manager.git
-cd Vanta-Manager/MultiRoblox
+git clone https://github.com/Garnt024020806/Roblox-Account-Manager-191.git
+cd Roblox-Account-Manager-191/VantaManager
 build.bat
 ```
 
@@ -187,7 +189,20 @@ Yes. Going headless only removes the window and stops it drawing. The game keeps
 
 <br>
 
-On your PC, in `%APPDATA%\multiroblox`. The folder keeps its old name so existing installs find their data. Cookies are encrypted with Windows DPAPI by default, or with AES-256-GCM if you set your own key. Nothing is uploaded anywhere. To update, run the new exe in place of the old one.
+In one of three places, and the window that asks when it starts always shows which one is in use:
+
+1. A folder named `data` next to `VantaManager.exe`, once accounts are saved there. This is the USB-stick
+   case — the whole install moves with you, no setup.
+2. A folder you picked at startup. The choice is remembered on that PC, and the asking stops.
+3. Otherwise `%APPDATA%\multiroblox` — the folder older versions used. The name stayed so existing
+   installs find their accounts.
+
+Cookies are encrypted with Windows DPAPI by default, which means only your Windows user on that PC can
+read them. If you set your own key (AES-256-GCM) instead, the same file opens on any machine — use that
+one for a stick. Nothing is uploaded anywhere. **Clear data** copies the files to a new folder next to
+yours, named after it plus `-backup-` and the date and time, before deleting.
+
+To update, run the new exe in place of the old one. Your saved accounts stay where they are.
 
 </details>
 

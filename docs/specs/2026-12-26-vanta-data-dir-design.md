@@ -65,10 +65,13 @@ to the Windows user — `src-tauri/src/crypto.rs:174-190`).
 
 ### 1. Resolution order (`src-tauri/src/paths.rs`)
 
-`app_data_dir()` becomes a cached (`OnceLock<PathBuf>`) resolution of, in order:
+`app_data_dir()` is decided once per run (`once_cell::sync::Lazy`, `src-tauri/src/paths.rs`) as the
+resolution of, in order:
 
-1. `<exe dir>\data` — if that directory exists. This is the portable rule; a folder next to the exe
-   needs no pointer and works on any machine.
+1. `<exe dir>\data` — if that directory exists **and holds accounts**. This is the portable rule; a
+   folder next to the exe needs no pointer and works on any machine. An unused one is skipped, otherwise
+   a leftover empty `data` folder would keep winning over the folder picked in the picker, and the app
+   would write somewhere the UI just said it was not using.
 2. The directory named in `%LOCALAPPDATA%\com.multiroblox.client\location.txt`, if it exists and is a
    directory. Chosen over living inside the data folder: a wipe must not destroy the pointer, and the
    pointer is a machine-local fact.
@@ -76,18 +79,26 @@ to the Windows user — `src-tauri/src/crypto.rs:174-190`).
 
 If (2) names a folder that is gone (stick unplugged), fall back to (3) and let the UI report the
 active folder so the empty list is explainable. Keep the resolution split as a pure function
-(`resolve(exe_dir, pointer, fallback) -> PathBuf`) so the order is testable without touching env.
+(`resolve(exe_dir, recorded, fallback) -> PathBuf`, `exe_dir` optional) so the order is testable
+without touching env, and keep `data_is_empty(dir)` in `paths.rs` because both `resolve` and the
+commands need it.
 
 ### 2. Commands (`src-tauri/src/commands.rs`, registered in `lib.rs`)
 
-- `data_info()` → `{ current, portable, pointer, drives: [{ root, label, kind, freeGb }] }`.
-  Drive enumeration via `GetLogicalDrives` + `GetDriveTypeW` + `GetVolumeInformationW`; the `windows`
-  crate is already a dependency and `Win32_Storage_FileSystem` is already an enabled feature.
-  `kind` distinguishes `removable` so USB sticks read as USB.
+- `data_info()` (async) → `{ current, portable, recorded, empty, drives: [{ root, kind, dataPath, freeGb }] }`.
+  Drive enumeration takes the letters `GetLogicalDrives` reports — an in-memory bitmask, so an absent
+  letter costs nothing — then `GetDriveTypeW` for `kind` (`usb`/`disk`/`network`, anything else skipped)
+  and `GetDiskFreeSpaceExW` for `freeGb`. It runs on a blocking thread with a 3-second deadline and
+  returns no drives when it runs out, because a card reader with no card can hold one probe for seconds
+  and this is asked before the startup picker is drawn. The volume label is left out:
+  `GetVolumeInformationW` needs five out-params for text nobody picks a folder by. `dataPath` names the
+  folder on that drive that already holds accounts (`data` or `VantaData`), so the picker can point
+  straight at it.
 - `data_set_dir(path: Option<String>)` → `{ ok, error }`.
   - `None` clears the pointer (back to the default folder).
-  - Validate at this boundary: absolute path, not a drive root, created if missing, and writable
-    (create then delete a probe file). Return the reason as text for the modal to show.
+  - Validate at this boundary: absolute path, not a drive root (`parent().is_none()` — counting
+    components misses `C:\`, which is Prefix + RootDir), not the active folder or inside it, created if
+    missing, and writable (create then delete a probe file). Return the reason as text for the modal.
   - When the current folder holds accounts and the target is empty, copy
     `accounts.json`, `settings.json`, `packages.json`, `genhistory.json` and `Local State` into the
     target first, so picking a folder never looks like losing the list again.
@@ -101,18 +112,38 @@ A modal on the existing `.overlay`/`.modal` classes, shown from `init()` **befor
 gate (that gate reads settings, which live in the folder being chosen), when:
 
 - the portable rule is not in effect, and either
-- no pointer exists and the default folder holds no accounts (a genuinely fresh install), or
+- the recorded folder is there but not reachable (`info.stale` — an unplugged stick means the app is
+  about to write somewhere he never picked, and a silent fallback to an old account list is the exact
+  failure this feature is supposed to prevent), or
+- no recorded folder exists and the active folder holds no accounts (a genuinely fresh install), or
 - the `askDataDir` setting is on.
 
-Contents: the active folder, one button per drive (USB marked), `This PC (default)`, a text input for
-a pasted path, and an *Ask which folder every start* checkbox. Picking a drive or pasting a path calls
-`data_set_dir`, which restarts. A one-line hint that a stick used across PCs needs an encryption key.
+Contents: the active folder, one button per drive (USB marked, filling the path box rather than
+committing, since a drive root is rejected), `Use this PC`, a text input for a pasted path, and an
+*Ask which folder every start* checkbox bound to `askDataDir`. Picking a path calls `data_set_dir`,
+which restarts. A one-line hint that a stick used across PCs needs an encryption key. Escape and a
+backdrop click cannot dismiss it (`renderer.js` keeps `m-datadir` open); it is a gate, not a dialog.
+Re-picking the folder already in use answers `ok` without a restart, and a recorded folder that has
+gone missing is named in red inside the modal.
+
+Because the modal appears once per machine, Settings → About also shows the folder in use
+(`stat-data-dir`), with the missing folder named next to it when the pointer is stale.
 
 ### 4. Wipe guard (`src-tauri/src/storage.rs`)
 
-`wipe_app_data` copies the five data files to `%APPDATA%\multiroblox-backup-<YYYYmmdd-HHMMSS>` before
-`remove_dir_all`, best-effort: a failed copy still wipes, so the "I forgot my key" escape hatch keeps
-working. The popup's confirm text names the backup folder.
+`wipe_app_data` copies the five data files to a sibling folder named
+`<data folder>-backup-<YYYYmmdd-HHMMSS>` (so `VantaData-backup-20261226-173428`) before
+`remove_dir_all`. The other four files are best-effort, but **a wipe that could not copy
+`accounts.json` stops without deleting anything** and says so.
+
+This is a change from the first draft, which let a failed copy wipe anyway so the "I forgot my key"
+escape hatch always worked. The escape hatch is what deleted the whole account list once already, and
+a copy that fails usually means the disk is full or the stick is write-protected — both fixable in a
+minute. Starting over is still possible: delete the folder in Explorer. The confirm text now describes
+what actually happens, and the button names the copy folder when it succeeds.
+
+Two wipes in the same second get `-2` on the second folder: the timestamp is only second-accurate, and
+the second copy is usually the emptier one.
 
 ## Left to the builder
 

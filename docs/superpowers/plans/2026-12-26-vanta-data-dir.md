@@ -10,6 +10,80 @@
 
 **Spec:** `docs/specs/2026-12-26-vanta-data-dir-design.md`
 
+## Status (2026-12-26, after review)
+
+Tasks 2-6 are written (commits `3cf9c1e`..`1c73e88`), and a review pass on 2026-12-26 fixed:
+
+- an empty `<exe>\data` folder used to beat the recorded folder, so a picked folder never took effect
+  (`paths.rs::resolve`, plus the picker's own idea of "already chosen") — task 3
+- the startup gate asked on every launch, against the anti-goal below; it is back to asking once per
+  machine unless `askDataDir` is ticked, and `data_info` reports `recorded` again — task 4, task 6
+- the clear-data confirm text named `multiroblox-backup-<date>` while the copy is named after the
+  folder actually in use — task 6 step 5
+- `data_info` blocked the window while it probed `A:`–`Z:`; it is an async command now, takes only the
+  letters `GetLogicalDrives` reports, and gives up after 3 seconds with no drive buttons (task 4)
+
+A second pass (three read-only audits plus a re-read of the whole flow) fixed, on 2026-12-26:
+
+- **a recorded folder that is no longer there was silent.** `data_info` splits it into `recorded` vs
+  `stale`, the gate asks when the pointer is stale, the modal names the missing folder, and Settings →
+  About shows the folder in use all the time (`renderer.js::showDataDir`, `index.html#dd-stale`,
+  `#stat-data-dir`). The spec's anti-goal of "an unexplained empty account list" was still reachable
+  through this door.
+- **re-picking the folder you are already in was an error** ("is inside the folder already in use"),
+  and the drive button prefills exactly that path. `data_set_dir` answers `ok` and does nothing.
+- **a path that merely spelled the same folder differently slipped every guard**, and a folder
+  *containing* the active data folder was accepted (it then copied the five files into the parent,
+  leaving two account lists). New `path_key`/`same_folder`/`is_inside` compare canonicalised,
+  case-folded paths and both nesting directions are rejected.
+- **the move could overwrite real files in the target** (`accounts_are_copied_only_when_the_target_
+  has_none` only looks at `accounts.json`, so a target with a `Local State` from another browser
+  profile had it replaced). `copy_data_files` now refuses any target file that is not an empty JSON
+  shape, and takes back the files it had already copied when it refuses.
+- **the restart skipped cleanup.** `data_set_dir` is a sync command, i.e. the main thread, and
+  `AppHandle::restart` says outright it cannot deliver `RunEvent::Exit` from there — so the CPU caps
+  stayed on running Roblox clients and the helper never got its EOF. It uses `request_restart` now.
+- **two saves from two instances could land on one temp name** (`jsonfile::write_atomic` counted from 0
+  in each process). The process id is in the name.
+- **`write_pointer` accepted a path containing a newline**, and `read_pointer` hands the whole file
+  back as the path, so the next boot would use a folder nobody chose. It is refused now.
+- **the wipe could destroy the accounts it had just failed to copy.** It stops without deleting
+  anything when `accounts.json` is present but not in the copy, and answers with where the copy went
+  so the button can name it instead of promising one. Two wipes in one second get separate copies.
+  (Spec §4 updated; the old "a failed copy still wipes" line was wrong.)
+- **generated-account history lost its unreadable entries.** `HistoryStore::read` blanked anything it
+  could not decrypt, and the next save wrote the blank over the only copy. The stored text stays put
+  now, and the rows say "Saved with another key" instead of showing the ciphertext or an empty
+  password (which also stops a pointless sign-in attempt with garbage).
+- **every cookie looked corrupt with no explanation** when a folder opened under a different Windows
+  login, because the default key is per-user. One plain line in the log says what happened and what to
+  do about it (`flagInvalidCookies`).
+- Ctrl+N could open the add-account modal over the folder gate.
+
+Left as-is after the same pass, deliberately:
+
+- The other synchronous commands that touch the disk (`settings_save`, `roblox_list_installs`, the
+  fflag and fps readers, `fps::FILE_LOCK`) can freeze the window for seconds on a slow or network
+  `AppData`. Same shape as the `data_info` bug, wider blast radius, and every one of them has call
+  sites in the launch path that need testing in-game. Not touched here.
+- The ~150 MB Chrome download now gives up after 60 idle seconds instead of hanging forever, but it is
+  still not cancellable from the UI while it is running.
+- `askDataDir` is not in the settings defaults map. Absent reads as off, which is the wanted default.
+- The tick is saved into the folder in use, so pointing at a folder that already has its own
+  `settings.json` keeps that folder's tick rather than the one just clicked. Consistent with
+  "settings belong to the data set", just not obvious.
+- The Chrome download, the helper shutdown deadline, and the launch-cancel leak from the audits are
+  still open.
+
+The Rust toolchain (cargo 1.101 + MSVC Build Tools) was installed on 2026-12-26 so this could actually
+be compiled and run. `node --check` passes on all three files in `src/`, and the startup gate plus the
+cookie paste path have logic tests in `scratch-vanta-js/` (outside the repo).
+
+The checkboxes below are **not** ticked, because nothing here has been compiled or run: this machine
+has no `cargo` and no MSVC linker, so `cargo test`, `cargo clippy`, `cargo build` and every manual
+smoke case (task 1 step 3, task 4 step 5, task 5, task 6 step 6, task 7) are still open. The Rust tests
+for the fixes above are written but have never executed.
+
 ## Global Constraints
 
 - No new crates. `windows` 0.58 is already a dependency with `Win32_Storage_FileSystem` and `Win32_Foundation` enabled; if a symbol needs another feature, add the feature to the existing list rather than a crate.
