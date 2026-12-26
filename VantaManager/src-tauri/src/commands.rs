@@ -941,10 +941,20 @@ fn list_drives() -> Vec<Value> {
             Some(json!({
                 "root": root,
                 "kind": kind,
+                "dataPath": data_candidate(&root).map(|p| p.to_string_lossy().to_string()),
                 "freeGb": (free_gb(&root) * 10.0).round() / 10.0,
             }))
         })
         .collect()
+}
+
+/// A drive that carries Vanta data keeps it in one of these two folders, so the
+/// picker can point straight at it instead of making him type the path.
+fn data_candidate(root: &str) -> Option<PathBuf> {
+    ["data", "VantaData"]
+        .iter()
+        .map(|name| Path::new(root).join(name))
+        .find(|dir| dir.is_dir() && !data_is_empty(dir))
 }
 
 #[tauri::command]
@@ -956,7 +966,6 @@ pub fn data_info() -> Value {
     json!({
         "current": current.to_string_lossy(),
         "portable": data_is_portable(&current, exe_dir.as_deref()),
-        "recorded": crate::paths::read_pointer().map(|p| p.to_string_lossy().to_string()),
         "empty": data_is_empty(&current),
         "drives": list_drives(),
     })
@@ -1095,6 +1104,17 @@ mod tests {
         assert!(!data_is_portable(&exe.join("data2"), Some(&exe)));
         assert!(!data_is_portable(&tmp("portable-other").join("data"), Some(&exe)));
         assert!(!data_is_portable(&exe.join("data"), None));
+    }
+
+    #[test]
+    fn a_drive_is_pointed_at_the_folder_that_holds_accounts() {
+        let root = tmp("stick");
+        let as_str = root.to_string_lossy().to_string();
+        assert_eq!(data_candidate(&as_str), None);
+        std::fs::create_dir_all(root.join("VantaData")).unwrap();
+        assert_eq!(data_candidate(&as_str), None, "an empty folder is not data");
+        std::fs::write(root.join("VantaData").join("accounts.json"), "[{\"id\":\"a\"}]").unwrap();
+        assert_eq!(data_candidate(&as_str), Some(root.join("VantaData")));
     }
 
     #[test]

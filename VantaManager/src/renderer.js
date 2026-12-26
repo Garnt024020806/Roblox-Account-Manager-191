@@ -236,12 +236,13 @@ function clearAppData() {
 // the encryption key and the account list live inside it.
 let _ddAsked = false;
 
-function shouldAskDataDir(info, st) {
-  if (info.portable) return false; // a data folder beside the exe is already the choice
-  return !!st.askDataDir || (!info.recorded && info.empty);
+function shouldAskDataDir(info) {
+  // A data folder beside the exe only counts as an already-made choice once it
+  // holds accounts: a stick loads silently, a folder that was never used asks.
+  return !(info.portable && !info.empty);
 }
 
-function showDataDirModal(info, st) {
+function showDataDirModal(info) {
   const cur = document.getElementById('dd-current');
   if (cur) cur.textContent = `Saving to: ${info.current}`;
   const box = document.getElementById('dd-drives');
@@ -251,15 +252,15 @@ function showDataDirModal(info, st) {
       const b = document.createElement('button');
       b.className = 'btn btn-ghost';
       b.style.cssText = 'height:34px;padding:0 10px;font-size:var(--fs-sm)';
-      b.textContent = `${d.root}${d.kind === 'usb' ? ' USB' : ''} · ${d.freeGb}GB free`;
-      b.onclick = () => chooseDataDir(d.root + 'VantaData');
+      b.textContent = `${d.root}${d.kind === 'usb' ? ' USB' : ''} · ${d.freeGb}GB free${d.dataPath ? ' · has data' : ''}`;
+      // Fills the box rather than committing: the folder on a stick is rarely the
+      // drive root, and a root is rejected anyway.
+      b.onclick = () => { const t = document.getElementById('dd-path'); if (t) t.value = d.dataPath || d.root + 'VantaData'; };
       box.appendChild(b);
     }
   }
   const err = document.getElementById('dd-err');
   if (err) err.style.display = 'none';
-  const ask = document.getElementById('dd-ask');
-  if (ask) ask.checked = !!st.askDataDir;
   openModal('m-datadir');
 }
 
@@ -268,11 +269,9 @@ async function dataDirGate() {
   let info = null;
   try { info = await api.dataInfo(); } catch { return false; }
   if (!info) return false;
-  let st = {};
-  try { st = (await api.loadSettings()) || {}; } catch {}
-  if (!shouldAskDataDir(info, st)) return false;
+  if (!shouldAskDataDir(info)) return false;
   _ddAsked = true;
-  showDataDirModal(info, st);
+  showDataDirModal(info);
   return true;
 }
 
@@ -291,8 +290,6 @@ async function chooseDataDir(path) {
 }
 
 function saveDataDirChoice() {
-  const ask = document.getElementById('dd-ask');
-  if (ask) api.saveSettings({ askDataDir: !!ask.checked });
   const typed = document.getElementById('dd-path');
   if (typed && typed.value.trim()) { chooseDataDir(typed.value.trim()); return; }
   closeModal('m-datadir');
@@ -1821,6 +1818,8 @@ function _flagCookieMaybeDead(id, error) {
 // these makes Roblox reject a perfectly good cookie as if it had expired.
 function normalizeCookie(raw) {
   const unquote = s => s.trim().replace(/^["']|["']$/g, '').trim();
+  // Unquote first: the name= prefix only becomes reachable once the quotes
+  // around a pasted value are gone.
   return unquote(unquote(String(raw || '')).replace(/^\.?ROBLOSECURITY=/, '').split(';')[0]);
 }
 
@@ -2345,13 +2344,31 @@ async function startBrowserLogin() {
   await finishLogin(res);
 }
 
+// One cookie per pasted line. Blank lines, anything too short to be a cookie,
+// and cookies already saved are dropped, so a whole exported file goes in as-is.
+function pastedCookies() {
+  const found = [];
+  const seen = new Set();
+  for (const line of document.getElementById('cookie-input').value.split(/\r?\n/)) {
+    const c = normalizeCookie(line);
+    if (c.length < 100 || seen.has(c) || accounts.some(a => a.cookie === c)) continue;
+    seen.add(c);
+    found.push(c);
+  }
+  return found;
+}
+
 async function addByCookie() {
-  if (!document.getElementById('cookie-input').value.trim()) return;
-  const cookie = normalizeCookie(document.getElementById('cookie-input').value);
-  if (!cookie || cookie.length < 100) {
-    setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>Cookie looks too short - make sure you copied the full value');
+  const typed = document.getElementById('cookie-input').value.trim();
+  const cookies = pastedCookies();
+  if (!cookies.length) {
+    setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>' +
+      (typed ? 'Nothing to add - already saved, or too short to be a cookie'
+             : 'Cookie looks too short - make sure you copied the full value'));
     return;
   }
+  if (cookies.length > 1) return addManyCookies(cookies);
+  const cookie = cookies[0];
   const btn = document.getElementById('btn-cookie-add');
   btn.disabled = true;
   btn.innerHTML = '<div class="spin"></div>Verifying';
@@ -2367,6 +2384,54 @@ async function addByCookie() {
     return;
   }
   await finishLogin({ success: true, cookie, username: res.username, userId: res.userId });
+}
+
+// Several cookies at once: verify each against Roblox, save the ones that answer,
+// and report the count instead of the per-account "Signed in as" flow.
+async function addManyCookies(cookies) {
+  const btn = document.getElementById('btn-cookie-add');
+  btn.disabled = true;
+  btn.innerHTML = '<div class="spin"></div>Verifying';
+  let added = 0;
+  const failed = [];
+  const progress = () => {
+    setStatus('login-status', 'load', '<div class="spin"></div>Checking ' + (added + failed.length) + ' of ' + cookies.length + '…');
+    btn.innerHTML = '<div class="spin"></div>' + added + ' added';
+  };
+  progress();
+  // Three at a time: this is one live request per cookie to Roblox, and a big
+  // paste would otherwise fire them all at once.
+  await _runWithConcurrency(cookies, 3, async (cookie) => {
+    let res;
+    try { res = await api.validateCookie(cookie); } catch (e) { res = { ok: false, reason: e?.message || String(e) }; }
+    if (!res || !res.ok) {
+      failed.push(String((res && res.reason) || 'invalid cookie').slice(0, 90));
+    } else {
+      try {
+        const a = await api.addAccount({ username: res.username, userId: res.userId, cookie, gameTarget: '' });
+        // Marked as checked so the health poller doesn't ask Roblox again for a
+        // cookie this flow already proved.
+        _cookieStatus[a.id] = 'ok';
+        _cookieCheckedWith[a.id] = cookie;
+        _cookieCheckedAt[a.id] = Date.now();
+        accounts.push(a);
+        added++;
+      } catch (e) { failed.push('could not save: ' + String(e?.message || e).slice(0, 90)); }
+    }
+    progress();
+  });
+  btn.disabled = false;
+  btn.innerHTML = '<span class="material-icons-round" style="font-size:15px">check</span>Add Account';
+  for (const f of failed) logEntry('warn', 'cookie', 'Skipped a pasted cookie: ' + f);
+  if (!added) {
+    setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>' + esc('None of them worked - ' + failed[0]));
+    return;
+  }
+  render();
+  logEntry('info', 'cookie', 'Imported ' + added + ' account' + (added === 1 ? '' : 's') + ' from pasted cookies');
+  setStatus('login-status', 'ok', '<span class="material-icons-round">check_circle</span>Added ' + added +
+    (failed.length ? ' · ' + failed.length + ' skipped (see Logs)' : ''));
+  setTimeout(() => closeModal('m-login'), 1500);
 }
 
 function cancelLogin() {
