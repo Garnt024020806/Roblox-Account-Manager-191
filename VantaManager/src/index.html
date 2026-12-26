@@ -1,0 +1,1247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://*.rbxcdn.com https://*.roblox.com; connect-src 'self' https://*.roblox.com https://core.bloxgen.net; object-src 'none'; base-uri 'self'; frame-src 'none'"/>
+<title>Vanta Manager</title>
+<link rel="stylesheet" href="fonts/fonts.css"/>
+<link rel="stylesheet" href="styles.css"/>
+<script>
+/* Theme bootstrap. Must stay inline and in <head>: renderer.js is loaded at
+   the end of <body>, so leaving the theme to it means the whole window paints
+   in the stylesheet's default palette first and then snaps to the real one.
+   That flash is glaring now the default is a pure-black theme.
+
+   Only the class is set here; renderer.js re-applies the same value later to
+   mark the selected theme card. Deliberately dependency-free and wrapped in
+   try/catch so a blocked localStorage can never stop the app from loading. */
+window.DEFAULT_THEME = 'dark';
+(function () {
+  var t;
+  try {
+    t = localStorage.getItem('ui-theme');
+    if (!t) { t = localStorage.getItem('theme') === 'light' ? 'light' : window.DEFAULT_THEME; }
+  } catch (e) { t = window.DEFAULT_THEME; }
+  var root = document.documentElement;
+  if (t === 'light') root.classList.add('light');
+  else if (t && t !== 'dark') root.classList.add('theme-' + t);
+})();
+</script>
+</head>
+<body>
+<div id="titlebar">
+  <div class="tb-brand">
+    <div class="tb-name">Vanta Manager</div>
+  <button class="tb-btn" id="discord-btn" onclick="openDiscord()" aria-label="Join our Discord" style="-webkit-app-region:no-drag">
+    <svg width="15" height="15" viewBox="0 0 127.14 96.36" fill="currentColor" xmlns="http://www.w3.org/2000/svg">
+      <path d="M107.7,8.07A105.15,105.15,0,0,0,81.47,0a72.06,72.06,0,0,0-3.36,6.83A97.68,97.68,0,0,0,49,6.83,72.37,72.37,0,0,0,45.64,0,105.89,105.89,0,0,0,19.39,8.09C2.79,32.65-1.71,56.6.54,80.21h0A105.73,105.73,0,0,0,32.71,96.36,77.7,77.7,0,0,0,39.6,85.25a68.42,68.42,0,0,1-10.85-5.18c.91-.66,1.8-1.34,2.66-2a75.57,75.57,0,0,0,64.32,0c.87.71,1.76,1.39,2.66,2a68.68,68.68,0,0,1-10.87,5.19,77,77,0,0,0,6.89,11.1A105.25,105.25,0,0,0,126.6,80.22h0C129.24,52.84,122.09,29.11,107.7,8.07ZM42.45,65.69C36.18,65.69,31,60,31,53s5-12.74,11.43-12.74S54,46,53.89,53,48.84,65.69,42.45,65.69Zm42.24,0C78.41,65.69,73.25,60,73.25,53s5-12.74,11.44-12.74S96.23,46,96.12,53,91.08,65.69,84.69,65.69Z"/>
+    </svg>
+  </button>
+  </div>
+  <nav id="topnav">
+    <span id="nav-pill" aria-hidden="true"></span>
+    <span id="nav-tip" aria-hidden="true"></span>
+    <button class="nav-item active" id="nav-accounts" onclick="goTo('accounts')" aria-label="Accounts"><span class="material-icons-round">manage_accounts</span><span class="nav-label">Accounts</span></button>
+    <button class="nav-item" id="nav-packages" onclick="goTo('packages')" aria-label="Groups"><span class="material-icons-round">inventory_2</span><span class="nav-label">Groups</span></button>
+    <button class="nav-item" id="nav-charts" onclick="goTo('charts')" aria-label="Charts"><span class="material-icons-round">bar_chart</span><span class="nav-label">Charts</span></button>
+    <button class="nav-item" id="nav-mixer" onclick="goTo('mixer')" aria-label="Mixer"><span class="material-icons-round">graphic_eq</span><span class="nav-label">Mixer</span></button>
+    <button class="nav-item" id="nav-generator" onclick="goTo('generator')" aria-label="Generator"><span class="material-icons-round">shuffle</span><span class="nav-label">Generator</span></button>
+    <button class="nav-item" id="nav-tracking" onclick="goTo('tracking')" aria-label="Tracking"><span class="material-icons-round">track_changes</span><span class="nav-label">Tracking</span></button>
+    <button class="nav-item" id="nav-settings" onclick="goTo('settings')" aria-label="Settings"><span class="material-icons-round">settings</span><span class="nav-label">Settings</span></button>
+    <button class="nav-item" id="nav-logs" onclick="goTo('logs')" aria-label="Logs"><span class="material-icons-round">terminal</span><span class="nav-label">Logs</span></button>
+    <span class="tb-running" id="tb-running" title="Roblox instances launched by Vanta Manager and still running" style="display:none"></span>
+  </nav>
+  <div class="tb-drag"></div>
+  <button class="tb-btn" onclick="openModal('m-help')" style="-webkit-app-region:no-drag"><span class="material-icons-round" style="font-size:15px">help_outline</span></button>
+  <div class="tb-controls">
+    <button class="tb-btn" onclick="api.minimize()" aria-label="Minimize"><span class="material-icons-round">remove</span></button>
+    <button class="tb-btn" onclick="api.maximize()" aria-label="Maximize"><span class="material-icons-round">crop_square</span></button>
+    <button class="tb-btn close" onclick="api.close()" aria-label="Close"><span class="material-icons-round">close</span></button>
+  </div>
+</div>
+<div id="layout">
+  <main id="main">
+    <div class="page-container">
+      <!-- accounts page -->
+      <div class="page active" id="page-accounts">
+        <div class="ph acct-ph">
+          <div class="acct-head">
+            <div class="acct-title-row">
+              <div class="ph-title" id="acct-title">Accounts</div>
+              <div class="ph-sub" id="acct-sub">Loading…</div>
+            </div>
+            <div class="search"><span class="material-icons-round">search</span><input id="acct-search" placeholder="Search accounts..." aria-label="Search accounts" oninput="onAcctSearch(this.value)"/></div>
+          </div>
+          <div class="ph-actions">
+            <span class="stat-meter" id="sys-cpu" title="CPU use across the whole PC">CPU<span class="meter"><i></i></span><b>–</b></span>
+            <span class="stat-meter" id="sys-mem" title="Memory use across the whole PC">Memory<span class="meter"><i></i></span><b>–</b></span>
+            <span class="stat-meter" id="sys-gpu" title="GPU use across the whole PC">GPU<span class="meter"><i></i></span><b>–</b></span>
+            <span class="strip-sep" aria-hidden="true"></span>
+            <label class="strip-afk" title="Keep instances past the 20-minute idle kick">Anti-AFK
+              <span class="toggle"><input type="checkbox" id="sb-antiafk" onchange="toggleAntiAfk('sb')"/><span class="toggle-trk"></span></span>
+            </label>
+            <span class="strip-sep" aria-hidden="true"></span>
+            <div class="view-toggle layout-toggle">
+              <button class="vt layout-vt" id="layout-btn" onclick="openAutoLayout()" aria-pressed="false" title="Line up your running windows on this screen"><span class="material-icons-round" id="layout-icon">grid_view</span><span class="vt-lbl" id="layout-label">Auto layout</span></button>
+            </div>
+            <span class="strip-sep strip-push" aria-hidden="true"></span>
+            <div class="view-toggle" id="acct-view">
+              <button class="vt active" id="vt-grid" onclick="setAcctView('grid')" title="Cards: big cards with avatars" aria-label="Cards"><span class="material-icons-round">view_module</span><span class="vt-lbl">Cards</span></button>
+              <button class="vt" id="vt-list" onclick="setAcctView('list')" title="Compact: one slim row per account" aria-label="Compact"><span class="material-icons-round">view_list</span><span class="vt-lbl">Compact</span></button>
+            </div>
+            <div class="filter-wrap">
+              <button class="btn-out strip-icon" id="filter-btn" onclick="toggleFilterMenu(event)" title="Filter accounts" aria-label="Filter accounts"><span class="material-icons-round">filter_list</span></button>
+              <div class="filter-menu" id="filter-menu">
+                <button class="active" data-f="all" onclick="setAcctFilter('all')">All accounts</button>
+                <button data-f="running" onclick="setAcctFilter('running')">Running</button>
+                <button data-f="idle" onclick="setAcctFilter('idle')">Not running</button>
+                <button data-f="valid-first" onclick="setAcctFilter('valid-first')">Valid first</button>
+                <button data-f="invalid-first" onclick="setAcctFilter('invalid-first')">Invalid first</button>
+              </div>
+            </div>
+            <button class="btn btn-danger kill-roblox-btn strip-icon" id="nav-kill" onclick="mixKillAll()" title="Kill all Roblox" aria-label="Kill all Roblox">
+              <span class="material-icons-round" style="font-size:18px">power_settings_new</span>
+            </button>
+          </div>
+        </div>
+        <div class="grid-wrap">
+          <div class="grid" id="grid"></div>
+          <div class="empty welcome" id="empty" style="display:none">
+            <div class="welcome-title">Welcome to Vanta Manager</div>
+            <div class="welcome-sub">Run several Roblox accounts at the same time. Three steps to get going:</div>
+            <div class="welcome-steps">
+              <div class="welcome-step">
+                <span class="welcome-num">1</span>
+                <div class="welcome-step-title">Add an account</div>
+                <div class="welcome-step-text">Sign in through Roblox, with a username and password, or with a cookie.</div>
+                <button class="btn btn-primary" onclick="openLogin()">Add account</button>
+              </div>
+              <div class="welcome-step">
+                <span class="welcome-num">2</span>
+                <div class="welcome-step-title">Make a group</div>
+                <div class="welcome-step-text">Put accounts together to start them all with one click, in the same server or each in its own.</div>
+                <button class="btn btn-ghost" onclick="goTo('packages')">Open Groups</button>
+              </div>
+              <div class="welcome-step">
+                <span class="welcome-num">3</span>
+                <div class="welcome-step-title">Turn on Anti-AFK</div>
+                <div class="welcome-step-text">Keeps every running account from being kicked for sitting idle.</div>
+                <button class="btn btn-ghost" id="welcome-afk" onclick="welcomeAntiAfk()">Turn on</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- packages page -->
+      <div class="page" id="page-packages">
+        <div class="ph" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <div class="ph-title">Groups</div>
+            <div class="ph-sub" id="pkg-sub">Group accounts and launch them together with one click</div>
+          </div>
+          <button class="btn btn-primary" style="padding:7px 12px;flex-shrink:0" onclick="openCreatePackage()">
+            <span class="material-icons-round" style="font-size:14px">add</span>New group
+          </button>
+        </div>
+        <div class="grid-wrap">
+          <div class="pkg-list" id="pkg-list"></div>
+          <div class="empty" id="pkg-empty" style="display:none">
+            <span class="material-icons-round">inventory_2</span>
+            <div class="empty-title">No groups yet</div>
+            <div class="empty-sub">Create a group to launch several accounts into the same game with one click.</div>
+            <button class="btn btn-primary" style="margin-top:8px;padding:6px 14px" onclick="openCreatePackage()">Create group</button>
+          </div>
+        </div>
+      </div>
+      <!-- charts page -->
+      <div class="page" id="page-charts">
+        <div class="ph" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <div class="ph-title">Charts</div>
+            <div class="ph-sub">Trending &amp; top games on Roblox</div>
+          </div>
+          <button class="btn btn-ghost" style="padding:7px 10px;flex-shrink:0" onclick="loadCharts()">
+            <span class="material-icons-round" style="font-size:13px">refresh</span>Refresh
+          </button>
+        </div>
+        <div class="charts-inner">
+        <div class="tab-bar" style="flex-shrink:0">
+          <button class="tab-btn active" id="ctab-popular" onclick="switchChartTab('popular')">Top Playing Now</button>
+          <button class="tab-btn" id="ctab-trending" onclick="switchChartTab('trending')">Top Rated</button>
+          <button class="tab-btn" id="ctab-favorited" onclick="switchChartTab('favorited')">Top Earning</button>
+        </div>
+        <div class="chart-search-wrap">
+          <div class="search" style="width:100%">
+            <span class="material-icons-round">search</span>
+            <input id="chart-search" type="text" placeholder="Search games…" aria-label="Search games" oninput="filterCharts(this.value)"/>
+          </div>
+        </div>
+        <div class="charts-scroll">
+          <div id="charts-loading" class="charts-loading"></div>
+          <div class="charts-grid" id="charts-grid" style="display:none"></div>
+          <div class="empty" id="charts-empty" style="display:none">
+            <span class="material-icons-round">wifi_off</span>
+            <div class="empty-title">Couldn't load games</div>
+            <div class="empty-sub">Check your connection and try again.</div>
+            <button class="btn btn-primary" style="margin-top:8px" onclick="loadCharts()">Try again</button>
+          </div>
+        </div>
+        </div>
+      </div>
+      <!-- mixer page -->
+      <div class="page" id="page-mixer" style="overflow-y:auto">
+        <div class="ph" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <div class="ph-title">Mixer</div>
+            <div class="ph-sub">Graphics, FPS and volume for every instance</div>
+          </div>
+        </div>
+        <div class="sw">
+          <!-- Graphics quality -->
+          <div class="sc">
+            <div class="sc-head">Graphics Quality</div>
+            <div class="sr" style="flex-direction:column;align-items:stretch;gap:10px">
+              <div class="sr-left">
+                <div class="sr-label">Render quality level</div>
+                <div class="sr-desc">Forces a fixed quality (1 = lowest, 21 = max). Applies to all instances on next launch.</div>
+              </div>
+              <div class="mix-row">
+                <label class="mix-auto"><span class="toggle sm"><input type="checkbox" id="mix-gfx-auto" onchange="mixGfxAutoToggle()"/><span class="toggle-trk"></span></span> Auto</label>
+                <input type="range" class="fps-slider" id="mix-gfx" min="1" max="21" step="1" value="10"
+                       oninput="mixGfxInput(this.value)"/>
+                <span class="fps-val-label" id="mix-gfx-val">10</span>
+              </div>
+            </div>
+          </div>
+          <!-- FPS cap -->
+          <div class="sc">
+            <div class="sc-head">FPS Cap</div>
+            <div class="sr" style="flex-direction:column;align-items:stretch;gap:10px">
+              <div class="sr-left">
+                <div class="sr-label">Target framerate</div>
+                <div class="sr-desc">Limits how many frames per second each instance draws. Applies on next launch.</div>
+              </div>
+              <div class="mix-row">
+                <label class="mix-auto"><span class="toggle sm"><input type="checkbox" id="mix-fps-unl" onchange="mixFpsUnlToggle()"/><span class="toggle-trk"></span></span> Unlimited</label>
+                <input type="range" class="fps-slider" id="mix-fps" min="10" max="9999" step="1" value="60"
+                       oninput="mixFpsInput(this.value)"/>
+                <span class="fps-val-label" id="mix-fps-val" style="min-width:40px">60</span>
+              </div>
+            </div>
+            <div class="sr"><div class="sr-left"><div class="sr-label">Protect FPS cap</div><div class="sr-desc">Roblox resets the cap when a client closes or its in-game settings change. While this is on, Vanta Manager puts your cap back within a few seconds and again before every launch.</div></div><label class="toggle"><input type="checkbox" id="mix-fps-lock" checked onchange="mixDirty()"/><span class="toggle-trk"></span></label></div>
+          </div>
+          <!-- Volume -->
+          <div class="sc">
+            <div class="sc-head">Master Volume</div>
+            <div class="sr" style="flex-direction:column;align-items:stretch;gap:10px">
+              <div class="sr-left">
+                <div class="sr-label">Roblox volume</div>
+                <div class="sr-desc">Sets the volume of every running Roblox window. Re-applied to new launches.</div>
+              </div>
+              <div class="mix-row">
+                <span class="material-icons-round" style="font-size:17px;color:var(--t3);flex-shrink:0">volume_up</span>
+                <input type="range" class="fps-slider" id="mix-vol" min="0" max="100" step="1" value="100"
+                       oninput="mixVolInput(this.value)"/>
+                <span class="fps-val-label" id="mix-vol-val" style="min-width:40px">100%</span>
+              </div>
+            </div>
+          </div>
+          <!-- Custom FFlags -->
+          <div class="sc">
+            <div class="sc-head">Custom FFlags</div>
+            <div class="sr" style="padding-bottom:6px">
+              <div class="sr-left">
+                <div class="sr-desc">Only flags on Roblox's allowlist are offered, since the client ignores the rest. Each one applies to every account. Used from the next launch.</div>
+              </div>
+            </div>
+            <div class="ff-list" id="ff-list"></div>
+            <div class="ff-foot">
+              <button class="btn btn-ghost" id="ff-add" onclick="ffAdd()"><span class="material-icons-round" style="font-size:15px">add</span>Add a flag</button>
+            </div>
+          </div>
+          <!-- Apply / actions -->
+          <div class="mix-actions">
+            <button class="btn btn-danger kill-roblox-btn" onclick="mixKillAll()" id="mix-kill-btn">
+              <span class="material-icons-round" style="font-size:15px">power_settings_new</span>Kill all Roblox
+            </button>
+            <span class="mix-pending" id="mix-pending" role="status">Unsaved changes</span>
+            <button class="btn btn-primary" onclick="mixApply()" id="mix-relaunch-btn">
+              <span class="material-icons-round" style="font-size:15px">check</span>Apply and save
+            </button>
+          </div>
+        </div>
+      </div>
+      <!-- generator page -->
+      <div class="page" id="page-generator">
+        <div class="ph" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <div class="ph-title">Generator</div>
+            <div class="ph-sub">Generate a Roblox alt via BloxGen or Altgen API</div>
+          </div>
+          <span class="gen-chip" id="gen-provider" data-state="none" title="Which service your key belongs to"><i></i><span id="gen-provider-text">No key yet</span></span>
+        </div>
+        <div class="sw gen-wrap">
+          <div class="gen-left">
+            <div class="gen-sec">Setup</div>
+            <div class="sc">
+              <div class="sr gen-keyrow">
+                <div class="sr-left"><div class="sr-label">API key</div><div class="sr-desc"><span id="gen-key-desc">Paste a BloxGen or Altgen key.</span></div>
+                  <div class="sr-more"><div>Keys starting with BLOX- use BloxGen and keys starting with MG_ use Altgen. The key is stored encrypted on this PC and only ever sent to that service.</div></div></div>
+                <div class="gen-key">
+                  <input type="password" id="gen-apikey" class="sr-input" placeholder="BLOX-XXXX... or MG_XXXX..." aria-label="BloxGen or Altgen API key" spellcheck="false" autocomplete="off" oninput="genOnKeyInput();saveGenKeySoon()"/>
+                  <button class="btn btn-ghost" onclick="genToggleKey()" id="gen-eye-btn" aria-label="Show or hide the key">
+                    <span class="material-icons-round" id="gen-eye-icon" style="font-size:16px">visibility</span>
+                  </button>
+                </div>
+              </div>
+              <div class="sr" id="gen-type-row" style="display:none">
+                <div class="sr-left"><div class="sr-label">Account type</div><div class="sr-desc" id="gen-type-desc">Fresh alt accounts</div></div>
+                <div class="cdd" id="cdd-gentype">
+                  <div class="cdd-trigger" id="cdd-gentype-trigger" onclick="toggleCdd('gentype')" role="button" tabindex="0" aria-label="Account type">
+                    <span class="cdd-label" id="cdd-gentype-label">Alt</span>
+                    <span class="material-icons-round cdd-arrow">expand_more</span>
+                  </div>
+                  <div class="cdd-menu" id="cdd-gentype-menu">
+                    <div class="cdd-option selected" data-value="alt" onclick="genSetType('alt','Alt','Fresh alt accounts')" role="button" tabindex="0">
+                      <div class="cdd-opt-left"><div class="cdd-opt-name">Alt</div><div class="cdd-opt-desc">Fresh alt accounts</div></div>
+                    </div>
+                    <div class="cdd-option" data-value="+30 days old" onclick="genSetType('+30 days old','+30 days old','Accounts aged 30+ days')" role="button" tabindex="0">
+                      <div class="cdd-opt-left"><div class="cdd-opt-name">+30 days old</div><div class="cdd-opt-desc">Accounts aged 30+ days</div></div>
+                    </div>
+                    <div class="cdd-option" data-value="+1 year old" onclick="genSetType('+1 year old','+1 year old','Accounts aged 1+ year')" role="button" tabindex="0">
+                      <div class="cdd-opt-left"><div class="cdd-opt-name">+1 year old</div><div class="cdd-opt-desc">Accounts aged 1+ year</div></div>
+                    </div>
+                    <div class="cdd-option" data-value="5+ years old" onclick="genSetType('5+ years old','5+ years old','Accounts aged 5+ years')" role="button" tabindex="0">
+                      <div class="cdd-opt-left"><div class="cdd-opt-name">5+ years old</div><div class="cdd-opt-desc">Accounts aged 5+ years</div></div>
+                    </div>
+                    <div class="cdd-option" data-value="dump" onclick="genSetType('dump','Dump','Dump accounts with extra account metadata')" role="button" tabindex="0">
+                      <div class="cdd-opt-left"><div class="cdd-opt-name">Dump</div><div class="cdd-opt-desc">Extra account metadata</div></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <button id="gen-btn" class="btn btn-primary gen-go" onclick="genCombo()">
+              <span class="material-icons-round" id="gen-btn-icon">bolt</span><span>Generate</span>
+            </button>
+            <div class="sc gen-latest is-empty" id="gen-latest">
+              <div class="gl-empty">
+                <span class="material-icons-round">bolt</span>
+                <b>Nothing generated yet</b>
+                <span class="sub">Press Generate and the new account shows up here.</span>
+              </div>
+              <div class="gl-body" id="gl-body">
+                <div class="gl-top">
+                  <span class="gl-mono" id="gl-mono">A</span>
+                  <div class="gl-id"><div class="gl-name" id="gl-name"></div><div class="gl-meta" id="gen-counter"></div></div>
+                </div>
+                <div class="gl-field"><label>Username</label><div class="gl-val" id="gl-user"></div>
+                  <button class="gl-icon" onclick="genCopyField('user')" title="Copy username" aria-label="Copy username"><span class="material-icons-round">content_copy</span></button></div>
+                <div class="gl-field"><label>Password</label><div class="gl-val gl-secret" id="gl-pass" data-shown="0"></div>
+                  <button class="gl-icon" onclick="genTogglePass()" title="Show or hide the password" aria-label="Show or hide the password"><span class="material-icons-round" id="gl-eye">visibility</span></button>
+                  <button class="gl-icon" onclick="genCopyField('pass')" title="Copy password" aria-label="Copy password"><span class="material-icons-round">content_copy</span></button></div>
+                <div class="gl-actions">
+                  <button id="gen-copy-btn" class="btn btn-ghost" onclick="genCopy()" title="Copy username:password">
+                    <span class="material-icons-round" style="font-size:15px">content_copy</span>
+                    <span>Copy both</span>
+                  </button>
+                  <button id="gen-add-btn" class="btn btn-primary" onclick="genAddToAccounts()" title="Sign in and add to your accounts">
+                    <span class="material-icons-round" style="font-size:15px">person_add</span>
+                    <span>Add</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="gen-right">
+            <div class="gen-sec">
+              <span>History</span><span class="gen-count" id="gen-count"></span><span class="gen-grow"></span>
+              <label class="gen-find" id="gen-find"><span class="material-icons-round">search</span><input type="text" id="gen-search" placeholder="Search" aria-label="Search the history" spellcheck="false" autocomplete="off" oninput="genSearch(this.value)"/></label>
+              <button class="btn btn-ghost gen-hist-clear" onclick="genClearHistory()">Clear</button>
+            </div>
+            <div class="sc is-empty" id="gen-history-sc">
+              <div id="gen-history-list"></div>
+              <div class="empty" id="gen-history-empty">
+                <span class="material-icons-round">history</span>
+                <div class="empty-title">Nothing generated yet</div>
+                <div class="empty-sub">Accounts you generate show up here, so you can copy them or add them later.</div>
+              </div>
+              <div class="empty" id="gen-history-nomatch">
+                <span class="material-icons-round">search_off</span>
+                <div class="empty-title">No match</div>
+                <div class="empty-sub">No generated account has that name.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <!-- tracking page -->
+      <div class="page" id="page-tracking">
+        <div class="ph">
+          <div>
+            <div class="ph-title">Tracking</div>
+            <div class="ph-sub">Automated screenshots sent to a Discord webhook</div>
+          </div>
+        </div>
+        <div class="sw split-layout">
+          <div class="sc">
+            <div class="sc-head">Webhook</div>
+            <div class="sr" style="flex-direction:column;align-items:stretch;gap:8px">
+              <div class="sr-left"><div class="sr-label">Discord webhook URL</div><div class="sr-desc">Screenshots are posted here as an image upload.</div></div>
+              <input class="sr-input" id="tracking-webhook-url" type="text" placeholder="https://discord.com/api/webhooks/..." onchange="saveTrackingWebhookUrl()" style="width:auto"/>
+            </div>
+            <div class="sr" style="flex-direction:column;align-items:stretch;gap:10px">
+              <div class="sr-left">
+                <div class="sr-label">Timed capture interval</div>
+                <div class="sr-desc">Capture each enabled account at this interval, and post to the webhook.</div>
+              </div>
+              <div class="mix-row">
+                <span class="material-icons-round" style="font-size:17px;color:var(--t3);flex-shrink:0">schedule</span>
+                <input type="range" class="fps-slider" id="tracking-interval" min="30" max="3600" step="30" value="300"
+                       oninput="trackingIntervalInput(this.value)" onchange="saveTrackingInterval()"/>
+                <span class="fps-val-label" id="tracking-interval-val" style="min-width:60px">5 min</span>
+              </div>
+            </div>
+          </div>
+          <div class="sc tracking-accounts-sc">
+            <div class="sc-head">Accounts</div>
+            <div id="tracking-accounts" class="tracking-accounts"></div>
+          </div>
+        </div>
+      </div>
+      <!-- settings page -->
+      <div class="page" id="page-settings">
+        <div class="ph">
+          <div>
+            <div class="ph-title">Settings</div>
+            <div class="ph-sub">App preferences &amp; themes</div>
+          </div>
+          <label class="st-search">
+            <span class="material-icons-round">search</span>
+            <input type="text" id="st-search" placeholder="Search settings..." aria-label="Search settings" spellcheck="false" autocomplete="off" oninput="settingsSearch(this.value)" onkeydown="settingsSearchKey(event)"/>
+          </label>
+        </div>
+        <div class="tab-bar" style="flex-shrink:0">
+          <button class="tab-btn active" id="stab-general" onclick="settingsTab('general')">General</button>
+          <button class="tab-btn" id="stab-performance" onclick="settingsTab('performance')">Performance</button>
+          <button class="tab-btn" id="stab-roblox" onclick="settingsTab('roblox')">Roblox</button>
+          <button class="tab-btn" id="stab-privacy" onclick="settingsTab('privacy')">Data &amp; Privacy</button>
+          <button class="tab-btn" id="stab-themes" onclick="settingsTab('themes')">Themes</button>
+        </div>
+        <div class="sw st" id="stab-panel-general">
+          <div class="st-sec">Window</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Hide to system tray</div>
+                <div class="sr-more"><div>Running accounts stay up. Click the tray icon to reopen the window, or right-click it to quit.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-hidetotray" onchange="toggleHideToTray()"/><span class="toggle-trk"></span></label>
+            </div>
+          </div>
+          <div class="st-sec">Multi-instance</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Multiple Roblox instances</div>
+                <div class="sr-more"><div>Holds Roblox's single-client lock so several clients can run at once. Turning this off releases it, and Roblox goes back to allowing one client.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-multiinstance" checked onchange="toggleMultiInstance()"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Protect each client's sign-in</div><div class="sr-desc">Stops clients swapping sign-ins (error 773).</div>
+                <div class="sr-more"><div>Keeps each client on its own account when it reconnects or teleports. While accounts are running, Roblox opened outside Vanta Manager may ask you to log in.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-protectsignin" checked onchange="toggleProtectSignIn()"/><span class="toggle-trk"></span></label>
+            </div>
+          </div>
+          <div class="st-sec">Anti-AFK</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Keep instances active</div><div class="sr-desc">Stops Roblox's 20-minute idle kick.</div>
+                <div class="sr-more"><div>Taps a harmless key into every running instance before the kick, so idle alts stay in the game.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-antiafk" onchange="toggleAntiAfk('set')"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Tap interval</div><div class="sr-desc">How long an instance can sit idle first.</div>
+                <div class="sr-more"><div>Anywhere from 5 to 17 minutes, which keeps it under the 20-minute kick.</div></div></div>
+              <span class="sr-num"><input type="number" class="sr-input" id="set-antiafk-interval" min="5" max="17" step="1" value="17" aria-label="Tap interval in minutes" onchange="antiAfkIntervalCommit()"/><span class="sr-unit">min</span></span>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Key to press</div><div class="sr-desc">Pick one your games don't use.</div>
+                <div class="sr-more"><div>Shift is the safest. A key like W or Space would move your character.</div></div></div>
+              <div class="key-pick"><button class="btn btn-ghost" id="set-antiafk-key" onclick="antiAfkPickKey()" title="Click, then press the key you want (Esc cancels)">Shift</button></div>
+            </div>
+          </div>
+          <div class="st-sec">Accounts</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Show the game on running tiles</div><div class="sr-desc">A tiny live picture instead of the avatar.</div>
+                <div class="sr-more"><div>Refreshed every 30 seconds and about 2 KB each, drawn by Windows without touching the game. Minimized windows keep their last picture.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-preview" onchange="togglePreview()"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Relaunch on disconnect</div>
+                <div class="sr-more"><div>If a running instance disconnects unexpectedly, the same account is relaunched into the same game.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-autorelaunch" onchange="toggleAutoRelaunch()"/><span class="toggle-trk"></span></label>
+            </div>
+          </div>
+          <div class="st-sec">About</div>
+          <div class="sc">
+            <div class="sr"><div class="sr-left"><div class="sr-label">Vanta Manager</div><div class="sr-desc" id="stat-app-ver">Version -</div></div></div>
+            <div class="sr"><div class="sr-left"><div class="sr-label">Accounts saved</div></div><span class="badge" id="stat-count">0</span></div>
+          </div>
+        </div>
+        <div class="sw st" id="stab-panel-performance" style="display:none">
+          <div class="st-sec">CPU</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Adaptive limits</div><div class="sr-desc">Limits clients that aren't in front.</div>
+                <div class="sr-more"><div>The client you are using keeps all the speed it needs. The others, the ones in the background, get the limits below. Nothing is paused or closed, a limited client just gets less time on the CPU.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-adaptive" onchange="perfToggle('adaptiveLimits','set-adaptive')"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr-sub" id="sub-adaptive"><div class="sr-sub-in"><div class="sr-sub-card">
+              <div class="sr-sub-title">In the background</div>
+              <div class="sr-sub-grid">
+                <div class="sr-sub-field"><span class="sr-sub-label">CPU limit</span>
+                  <div class="gv-seg mini" id="seg-bgcpu">
+                    <button type="button" data-v="0" onclick="perfSeg('bgCpuLimit',0)">Off</button>
+                    <button type="button" data-v="50" onclick="perfSeg('bgCpuLimit',50)">50%</button>
+                    <button type="button" data-v="25" onclick="perfSeg('bgCpuLimit',25)">25%</button>
+                    <button type="button" data-v="10" onclick="perfSeg('bgCpuLimit',10)">10%</button>
+                    <button type="button" data-v="5" onclick="perfSeg('bgCpuLimit',5)">5%</button>
+                  </div></div>
+                <div class="sr-sub-field"><span class="sr-sub-label">Efficiency mode</span>
+                  <label class="toggle"><input type="checkbox" id="set-bgeco" onchange="perfToggle('bgEfficiency','set-bgeco')"/><span class="toggle-trk"></span></label></div>
+                <div class="sr-sub-field"><span class="sr-sub-label">Trim memory every</span>
+                  <div class="gv-seg mini" id="seg-bgtrim">
+                    <button type="button" data-v="0" onclick="perfSeg('bgTrimMin',0)">Off</button>
+                    <button type="button" data-v="5" onclick="perfSeg('bgTrimMin',5)">5m</button>
+                    <button type="button" data-v="15" onclick="perfSeg('bgTrimMin',15)">15m</button>
+                    <button type="button" data-v="30" onclick="perfSeg('bgTrimMin',30)">30m</button>
+                    <button type="button" data-v="60" onclick="perfSeg('bgTrimMin',60)">60m</button>
+                  </div></div>
+              </div>
+              <div class="sr-sub-note">The CPU limit is a share of your whole CPU. Efficiency mode asks Windows to run background clients on the cheapest cores at a lower speed.</div>
+            </div></div></div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Fair CPU cap</div><div class="sr-desc">Each client's cap shrinks as more run.</div>
+                <div class="sr-more"><div>Splits the CPU evenly: with 2 clients running each may use up to half of it, with 4 a quarter, and never less than 5%. One client alone isn't capped.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-fair" onchange="perfToggle('fairCpuCap','set-fair')"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Spread clients over CPU cores</div>
+                <div class="sr-more"><div>Stops every client from piling onto the same cores. They get their own share of the cores, and when there are more clients than cores, one core each in turn. A single client can use all of them.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-spread" onchange="perfToggle('spreadCores','set-spread')"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Lower priority when several run</div><div class="sr-desc">Leaves more CPU for the rest of your PC.</div>
+                <div class="sr-more"><div>Once more than one account is running, every client drops to Below Normal priority so Windows doesn't split the CPU evenly across idle clients. Goes back to Normal when one is left.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-lowpriority" onchange="toggleLowPriority()"/><span class="toggle-trk"></span></label>
+            </div>
+          </div>
+          <div class="st-sec st-sec-row"><span class="st-sec-t">Memory</span>
+            <button class="btn btn-ghost" onclick="mixTrimMemory('set-trim-btn')" id="set-trim-btn" title="Release unused memory from every running client now"><span class="material-icons-round" style="font-size:15px">memory</span>Trim now</button>
+          </div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Trim memory every</div>
+                <div class="sr-more"><div>Only memory the game isn't using is released, so nothing is closed or slowed down. The Trim now button at the top of this section does it once, right away.</div></div></div>
+              <span class="sr-num">
+                <input type="number" class="sr-input" id="set-autotrim-interval" min="1" max="30" step="1" value="5" aria-label="Trim interval in minutes" onchange="autoTrimIntervalCommit()"/><span class="sr-unit">min</span>
+                <label class="toggle"><input type="checkbox" id="set-autotrim" onchange="toggleAutoTrim()"/><span class="toggle-trk"></span></label>
+              </span>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">RAM limit per instance</div>
+                <div class="sr-more"><div>Anything above the cap is paged to disk, so the game keeps running, but too low a cap makes it stutter. 512 MB is the lowest cap; leave it empty for no limit. Applies to running clients right away, and Edit account can override it per account.</div></div></div>
+              <span class="sr-num"><input type="number" class="sr-input" id="set-ramlimit" min="0" max="16384" step="256" placeholder="Off" aria-label="RAM limit per instance in MB" onchange="ramLimitCommit()"/><span class="sr-unit">MB</span></span>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Throttle on high memory</div>
+                <div class="sr-more"><div>When a client grows past this size it is held to the CPU limit below until it shrinks again, which also slows how fast it can keep growing. It lets go once the client is 10% under the size. Clients still loading are left alone.</div></div></div>
+              <span class="sr-num">
+                <input type="number" class="sr-input" id="set-throttle-mb" min="512" max="65536" step="256" value="4096" aria-label="Throttle above this memory size in MB" onchange="perfNum('throttleMemMb','set-throttle-mb',4096)"/><span class="sr-unit">MB</span>
+                <label class="toggle"><input type="checkbox" id="set-throttle" onchange="perfToggle('throttleHighMem','set-throttle')"/><span class="toggle-trk"></span></label>
+              </span>
+            </div>
+            <div class="sr-sub" id="sub-throttle"><div class="sr-sub-in"><div class="sr-sub-card sr-sub-line">
+              <div class="sr-sub-title">Throttle CPU limit</div>
+              <div class="gv-seg mini" id="seg-thrcpu">
+                <button type="button" data-v="25" onclick="perfSeg('throttleCpu',25)">25%</button>
+                <button type="button" data-v="10" onclick="perfSeg('throttleCpu',10)">10%</button>
+                <button type="button" data-v="5" onclick="perfSeg('throttleCpu',5)">5%</button>
+                <button type="button" data-v="2" onclick="perfSeg('throttleCpu',2)">2%</button>
+              </div>
+            </div></div></div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Restart on high memory</div><div class="sr-desc">Disconnects and relaunches a client past this size.</div>
+                <div class="sr-more"><div>A client that stays over this size is closed and started again in its game, so a leak can't grow forever. It has to stay over for a few seconds, a client is restarted at most once every 10 minutes, and one that is still loading is left alone. The account needs its cookie saved, as for any launch.</div></div></div>
+              <span class="sr-num">
+                <input type="number" class="sr-input" id="set-restart-mb" min="512" max="65536" step="256" value="6144" aria-label="Restart above this memory size in MB" onchange="perfNum('restartMemMb','set-restart-mb',6144)"/><span class="sr-unit">MB</span>
+                <label class="toggle"><input type="checkbox" id="set-restart" onchange="perfToggle('restartHighMem','set-restart')"/><span class="toggle-trk"></span></label>
+              </span>
+            </div>
+          </div>
+          <div class="st-sec">Network</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Bandwidth limit</div>
+                <div class="sr-more"><div>Caps outbound (upload) traffic only, for all Roblox clients together, as a Windows QoS policy. Applying needs admin rights (Windows asks each time) and lasts until Windows restarts.</div></div></div>
+              <span class="sr-num">
+                <button class="btn btn-ghost" id="bw-apply" onclick="bwApply()">Apply (admin)</button>
+                <input type="number" class="sr-input" id="set-bw-kbps" min="64" max="10000000" step="100" value="1000" aria-label="Upload limit in kilobits per second" onchange="bwKbpsCommit()"/><span class="sr-unit">kbit/s</span>
+                <label class="toggle"><input type="checkbox" id="set-bw-on" aria-label="Limit upload"/><span class="toggle-trk"></span></label>
+              </span>
+            </div>
+          </div>
+          <div class="st-sec">Windows</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Headless clients</div><div class="sr-desc">Runs clients with no window or taskbar button. They draw nothing.</div>
+                <div class="sr-more"><div>The window is minimized and then hidden, so the client has nothing to draw. The game keeps running as normal: physics, scripts and the connection carry on, and anti-AFK and tracking still work. Applies to accounts whose window is set to Default in Edit account, Performance, including ones already running. Right-click an account to show its window.</div></div></div>
+              <label class="toggle"><input type="checkbox" id="set-hidewindows" onchange="toggleHideWindows()"/><span class="toggle-trk"></span></label>
+            </div>
+          </div>
+          <div class="st-sec">Graphics</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Graphics API</div>
+                <div class="sr-more"><div>Automatic lets Roblox pick. Applies from the next launch.</div></div></div>
+              <div class="cdd" id="cdd-rendereng">
+                <div class="cdd-trigger" id="cdd-rendereng-trigger" onclick="toggleCdd('rendereng')" role="button" tabindex="0" aria-label="Rendering engine">
+                  <span class="cdd-label" id="cdd-rendereng-label">Automatic</span>
+                  <span class="material-icons-round cdd-arrow">expand_more</span>
+                </div>
+                <div class="cdd-menu" id="cdd-rendereng-menu">
+                  <div class="cdd-option selected" data-value="" onclick="setRenderEngine('')" role="button" tabindex="0">
+                    <div class="cdd-opt-left"><div class="cdd-opt-name">Automatic</div><div class="cdd-opt-desc">Roblox picks the best backend for your GPU</div></div>
+                    <span class="material-icons-round cdd-check">check</span>
+                  </div>
+                  <div class="cdd-option" data-value="d3d11" onclick="setRenderEngine('d3d11')" role="button" tabindex="0">
+                    <div class="cdd-opt-left"><div class="cdd-opt-name">Direct3D 11</div><div class="cdd-opt-desc">Default on most Windows systems</div></div>
+                    <span class="material-icons-round cdd-check">check</span>
+                  </div>
+                  <div class="cdd-option" data-value="opengl" onclick="setRenderEngine('opengl')" role="button" tabindex="0">
+                    <div class="cdd-opt-left"><div class="cdd-opt-name">OpenGL</div><div class="cdd-opt-desc">Fallback for unsupported DirectX drivers</div></div>
+                    <span class="material-icons-round cdd-check">check</span>
+                  </div>
+                  <div class="cdd-option" data-value="vulkan" onclick="setRenderEngine('vulkan')" role="button" tabindex="0">
+                    <div class="cdd-opt-left"><div class="cdd-opt-name">Vulkan</div><div class="cdd-opt-desc">Newer GPUs, can improve performance</div></div>
+                    <span class="material-icons-round cdd-check">check</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="st-sec">Advanced graphics</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Anti-aliasing</div></div>
+                <div class="cdd" id="cdd-agmsaa">
+                  <div class="cdd-trigger" id="cdd-agmsaa-trigger" onclick="toggleCdd('agmsaa')" role="button" tabindex="0" aria-label="Anti-aliasing">
+                    <span class="cdd-label" id="cdd-agmsaa-label">Default</span>
+                    <span class="material-icons-round cdd-arrow">expand_more</span>
+                  </div>
+                  <div class="cdd-menu" id="cdd-agmsaa-menu">
+                    <div class="cdd-option" data-value="default" onclick="agSet({ msaa: 'default' })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Default</div><div class="cdd-opt-desc">Roblox's choice</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="1" onclick="agSet({ msaa: 1 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">x1</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="2" onclick="agSet({ msaa: 2 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">x2</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="4" onclick="agSet({ msaa: 4 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">x4</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="8" onclick="agSet({ msaa: 8 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">x8</div></div><span class="material-icons-round cdd-check">check</span></div>
+                  </div>
+                </div>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Texture quality</div></div>
+                <div class="cdd" id="cdd-agtex">
+                  <div class="cdd-trigger" id="cdd-agtex-trigger" onclick="toggleCdd('agtex')" role="button" tabindex="0" aria-label="Texture quality">
+                    <span class="cdd-label" id="cdd-agtex-label">Default</span>
+                    <span class="material-icons-round cdd-arrow">expand_more</span>
+                  </div>
+                  <div class="cdd-menu" id="cdd-agtex-menu">
+                    <div class="cdd-option" data-value="default" onclick="agSet({ texture: 'default' })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Default</div><div class="cdd-opt-desc">Roblox's choice</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="0" onclick="agSet({ texture: 0 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Lowest</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="1" onclick="agSet({ texture: 1 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Low</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="2" onclick="agSet({ texture: 2 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Medium</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="3" onclick="agSet({ texture: 3 })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">High</div></div><span class="material-icons-round cdd-check">check</span></div>
+                  </div>
+                </div>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Grass</div></div>
+                <div class="cdd" id="cdd-aggrass">
+                  <div class="cdd-trigger" id="cdd-aggrass-trigger" onclick="toggleCdd('aggrass')" role="button" tabindex="0" aria-label="Grass">
+                    <span class="cdd-label" id="cdd-aggrass-label">Default</span>
+                    <span class="material-icons-round cdd-arrow">expand_more</span>
+                  </div>
+                  <div class="cdd-menu" id="cdd-aggrass-menu">
+                    <div class="cdd-option" data-value="default" onclick="agSet({ grass: 'default' })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Default</div><div class="cdd-opt-desc">Roblox's choice</div></div><span class="material-icons-round cdd-check">check</span></div>
+                    <div class="cdd-option" data-value="hidden" onclick="agSet({ grass: 'hidden' })" role="button" tabindex="0"><div class="cdd-opt-left"><div class="cdd-opt-name">Hidden</div></div><span class="material-icons-round cdd-check">check</span></div>
+                  </div>
+                </div>
+            </div>
+          </div>
+        </div>
+        <div class="sw st" id="stab-panel-roblox" style="display:none">
+          <div class="st-sec">Install</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Roblox install</div><div class="sr-desc"><span id="install-desc">Looking for installs…</span></div>
+                <div class="sr-more"><div>Bloxstrap, Fishstrap, Froststrap and Voidstrap are found too. Auto picks the install that has Roblox's current version.</div></div></div>
+              <button class="btn btn-ghost" id="install-rescan" onclick="installsInit(true, true)" title="Look for Roblox installs again" aria-label="Rescan for Roblox installs"><span class="material-icons-round" style="font-size:17px">refresh</span></button>
+              <div class="cdd cdd-wide" id="cdd-install">
+                <div class="cdd-trigger" id="cdd-install-trigger" onclick="toggleCdd('install')" role="button" tabindex="0" aria-label="Roblox install">
+                  <span class="cdd-label" id="cdd-install-label">Auto</span>
+                  <span class="material-icons-round cdd-arrow">expand_more</span>
+                </div>
+                <div class="cdd-menu" id="cdd-install-menu"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="sw st" id="stab-panel-privacy" style="display:none">
+          <div class="st-sec">Encryption</div>
+          <div class="sc">
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Algorithm</div><div class="sr-desc" id="stat-enc-algo-desc">Used to encrypt cookies stored on disk.</div></div>
+              <span class="badge g" id="stat-enc-algo">AES-256-GCM</span>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Encryption key</div><div class="sr-desc">Locks your saved accounts with a passphrase.</div>
+                <div class="sr-more"><div>You'll need to enter it every time Vanta Manager starts.</div></div></div>
+              <div class="st-key">
+                <input type="password" class="sr-input" id="custom-key" placeholder="e.g. SecureKey1234@A#" aria-label="Encryption key" oninput="onKeyInput()"/>
+                <button class="btn btn-ghost" onclick="toggleKeyVisibility()" aria-label="Show or hide the key">
+                  <span class="material-icons-round" style="font-size:16px" id="key-vis-icon">visibility</span>
+                </button>
+                <button class="btn btn-primary" onclick="saveKeySettings()" id="btn-save-key">Save</button>
+              </div>
+            </div>
+          </div>
+          <div class="st-sec">Data</div>
+          <div class="sc">
+            <div class="sr"><div class="sr-left"><div class="sr-label">Storage</div><div class="sr-desc">Cookies are encrypted and stay on this PC.</div></div><span class="badge g">Local only</span></div>
+            <div class="sr"><div class="sr-left"><div class="sr-label">Clear all accounts</div><div class="sr-desc">Removes every saved account and sign-in.</div></div><button class="btn btn-danger" onclick="clearAll()">Clear all</button></div>
+          </div>
+        </div>
+        <div class="st-empty" id="st-empty" hidden>No settings match your search.</div>
+        <!-- Themes tab panel -->
+        <div class="sw" id="stab-panel-themes" style="display:none">
+          <div class="themes-grid" id="themes-grid-inner">
+            <div class="theme-card" data-theme="dark" onclick="setTheme('dark')" role="button" tabindex="0" aria-label="Dark theme">
+              <div class="tc-mini" style="--m-bg:#0e0e10;--m-panel:#18181d;--m-ac:#5c5ce0;--m-text:#f0f0f5;--m-dim:rgba(255,255,255,.18);--m-bd:rgba(255,255,255,.06)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Dark</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#0e0e10"></span><span class="tc-sw" style="background:#18181d"></span><span class="tc-sw" style="background:#5c5ce0"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="light" onclick="setTheme('light')" role="button" tabindex="0" aria-label="Light theme">
+              <div class="tc-mini" style="--m-bg:#f4f4f8;--m-panel:#ffffff;--m-ac:#5c5ce0;--m-text:#0e0e1a;--m-dim:rgba(0,0,0,.14);--m-bd:rgba(0,0,0,.08)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Light</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#f4f4f8"></span><span class="tc-sw" style="background:#ffffff"></span><span class="tc-sw" style="background:#5c5ce0"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="mono" onclick="setTheme('mono')" role="button" tabindex="0" aria-label="Mono theme">
+              <div class="tc-mini" style="--m-bg:#141414;--m-panel:#202020;--m-ac:#ffffff;--m-text:#ffffff;--m-dim:rgba(255,255,255,.22);--m-bd:rgba(255,255,255,.12)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Mono</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#141414"></span><span class="tc-sw" style="background:#c4c4c4"></span><span class="tc-sw" style="background:#ffffff"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="midnight" onclick="setTheme('midnight')" role="button" tabindex="0" aria-label="Midnight theme">
+              <div class="tc-mini" style="--m-bg:#0a0e1a;--m-panel:#141a2e;--m-ac:#4f7cff;--m-text:#eaf0ff;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(120,150,255,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Midnight</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#0a0e1a"></span><span class="tc-sw" style="background:#141a2e"></span><span class="tc-sw" style="background:#4f7cff"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="aurora" onclick="setTheme('aurora')" role="button" tabindex="0" aria-label="Aurora theme">
+              <div class="tc-mini" style="--m-bg:#07140f;--m-panel:#11221b;--m-ac:#2dd4bf;--m-text:#e6fff7;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(120,255,220,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Aurora</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#07140f"></span><span class="tc-sw" style="background:#11221b"></span><span class="tc-sw" style="background:#2dd4bf"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="sunset" onclick="setTheme('sunset')" role="button" tabindex="0" aria-label="Sunset theme">
+              <div class="tc-mini" style="--m-bg:#170b12;--m-panel:#281320;--m-ac:#ff7a59;--m-text:#ffe9df;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(255,170,140,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Sunset</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#170b12"></span><span class="tc-sw" style="background:#281320"></span><span class="tc-sw" style="background:#ff7a59"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="crimson" onclick="setTheme('crimson')" role="button" tabindex="0" aria-label="Crimson theme">
+              <div class="tc-mini" style="--m-bg:#160a0c;--m-panel:#271216;--m-ac:#f43f5e;--m-text:#ffe4e8;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(255,120,130,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Crimson</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#160a0c"></span><span class="tc-sw" style="background:#271216"></span><span class="tc-sw" style="background:#f43f5e"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="ocean" onclick="setTheme('ocean')" role="button" tabindex="0" aria-label="Ocean theme">
+              <div class="tc-mini" style="--m-bg:#07121a;--m-panel:#0f2030;--m-ac:#38bdf8;--m-text:#dff1ff;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(110,190,255,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Ocean</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#07121a"></span><span class="tc-sw" style="background:#0f2030"></span><span class="tc-sw" style="background:#38bdf8"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="grape" onclick="setTheme('grape')" role="button" tabindex="0" aria-label="Grape theme">
+              <div class="tc-mini" style="--m-bg:#120a1c;--m-panel:#211333;--m-ac:#a855f7;--m-text:#f0e4ff;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(190,140,255,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Grape</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#120a1c"></span><span class="tc-sw" style="background:#211333"></span><span class="tc-sw" style="background:#a855f7"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="forest" onclick="setTheme('forest')" role="button" tabindex="0" aria-label="Forest theme">
+              <div class="tc-mini" style="--m-bg:#0a1410;--m-panel:#13251c;--m-ac:#4ade80;--m-text:#e2ffec;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(140,220,160,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Forest</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#0a1410"></span><span class="tc-sw" style="background:#13251c"></span><span class="tc-sw" style="background:#4ade80"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="amber" onclick="setTheme('amber')" role="button" tabindex="0" aria-label="Amber theme">
+              <div class="tc-mini" style="--m-bg:#161106;--m-panel:#271e0d;--m-ac:#f59e0b;--m-text:#fff1d8;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(255,200,110,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Amber</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#161106"></span><span class="tc-sw" style="background:#271e0d"></span><span class="tc-sw" style="background:#f59e0b"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="rose" onclick="setTheme('rose')" role="button" tabindex="0" aria-label="Rose theme">
+              <div class="tc-mini" style="--m-bg:#170b11;--m-panel:#29131f;--m-ac:#fb7185;--m-text:#ffe6ee;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(255,150,190,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Rose</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#170b11"></span><span class="tc-sw" style="background:#29131f"></span><span class="tc-sw" style="background:#fb7185"></span></span>
+              </div>
+            </div>
+            <div class="theme-card" data-theme="graphite" onclick="setTheme('graphite')" role="button" tabindex="0" aria-label="Graphite theme">
+              <div class="tc-mini" style="--m-bg:#0d0e10;--m-panel:#1a1c21;--m-ac:#94a3b8;--m-text:#eef1f6;--m-dim:rgba(255,255,255,.16);--m-bd:rgba(160,170,190,.14)">
+                <span class="tcm-bg"></span>
+                <span class="tcm-side"><i></i><i class="on"></i><i></i><i></i></span>
+                <span class="tcm-card"><b></b><u></u><span class="tcm-btn"></span></span>
+              </div>
+              <div class="tc-foot">
+                <span class="tc-name"><span class="tc-check"><span class="material-icons-round">check</span></span>Graphite</span>
+                <span class="tc-sws"><span class="tc-sw" style="background:#0d0e10"></span><span class="tc-sw" style="background:#1a1c21"></span><span class="tc-sw" style="background:#94a3b8"></span></span>
+              </div>
+            </div>
+                    </div>
+        </div>
+      </div>
+      <!-- logs page -->
+      <div class="page" id="page-logs">
+        <div class="ph">
+          <div>
+            <div class="ph-title">Logs</div>
+            <div class="ph-sub">Session log. Press Ctrl+F to find.</div>
+          </div>
+          <div class="ph-actions">
+            <div class="gv-seg" id="log-filter">
+              <button class="active" data-f="all" onclick="setLogFilter('all')">All</button>
+              <button data-f="err" onclick="setLogFilter('err')">Errors</button>
+              <button data-f="launch" onclick="setLogFilter('launch')">Launch</button>
+            </div>
+            <button class="btn btn-ghost" onclick="logsCopy()"><span class="material-icons-round" style="font-size:15px">content_copy</span>Copy</button>
+            <button class="btn btn-ghost" onclick="logsClear()"><span class="material-icons-round" style="font-size:15px">delete_sweep</span>Clear</button>
+          </div>
+        </div>
+        <div id="log-find" class="log-find" style="display:none">
+          <span class="material-icons-round">search</span>
+          <input id="log-find-input" placeholder="Find in logs…" aria-label="Find in logs" spellcheck="false" autocomplete="off"/>
+          <span id="log-find-count" class="log-find-count"></span>
+        </div>
+        <div class="logs-panel"><div id="logs-list" class="logs-text" tabindex="0">
+          <div class="logs-empty"><span class="material-icons-round">terminal</span>No log entries yet.</div>
+        </div></div>
+      </div>
+    </div>
+    <div id="game-view" class="game-view"></div>
+  </main>
+</div>
+<!-- tracking region picker -->
+<div class="overlay" id="m-region-picker" data-backdrop-close="true" onmousedown="if(event.target===this)closeRegionPicker()">
+  <div class="modal" onclick="event.stopPropagation()" style="width:660px;max-width:92vw">
+    <div class="modal-title">Outline capture region</div>
+    <div class="modal-sub">Drag to outline one or more spots to capture. Click a spot to remove it. Leave empty to capture the full window.</div>
+    <div class="region-picker-wrap" id="region-picker-wrap">
+      <img id="region-picker-img" draggable="false" alt=""/>
+      <div id="region-picker-box" class="region-picker-box" style="display:none"></div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="resetRegionPicker()">Full window</button>
+      <button class="btn btn-ghost" onclick="closeRegionPicker()">Cancel</button>
+      <button class="btn btn-primary" onclick="saveRegionPicker()">Save</button>
+    </div>
+  </div>
+</div>
+<!-- confirm delete -->
+<div class="overlay" id="m-confirm-delete" data-backdrop-close="true">
+  <div class="modal" onclick="event.stopPropagation()" style="width:320px">
+    <div class="modal-title">Are you sure?</div>
+    <div class="modal-sub" id="m-confirm-delete-msg">This action cannot be undone.</div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal('m-confirm-delete')">Cancel</button>
+      <button class="btn btn-danger" id="m-confirm-delete-btn">Delete</button>
+    </div>
+  </div>
+</div>
+<!-- encryption unlock / setup modal -->
+<div class="overlay" id="m-enc" data-backdrop-close="false">
+  <div class="modal" onclick="event.stopPropagation()" style="width:360px">
+    <div class="modal-title" id="enc-title" style="font-size:var(--fs-lg);margin-bottom:6px">Enter your encryption key</div>
+    <div class="modal-sub" id="enc-desc" style="font-size:var(--fs-md);margin-bottom:0">Enter the key you set to unlock your saved accounts.</div>
+    <div style="display:flex;gap:8px;align-items:center;margin:14px 0 2px">
+      <input type="password" class="sr-input" id="enc-input" placeholder="e.g. SecureKey1234@A#" style="flex:1;width:auto" onkeydown="if(event.key==='Enter')submitEnc()" autocomplete="off" spellcheck="false"/>
+      <button class="btn btn-ghost" style="height:40px;padding:0 12px" onclick="toggleKeyVisibility('enc-input','enc-vis-icon')" aria-label="Show or hide key">
+        <span class="material-icons-round" style="font-size:14px" id="enc-vis-icon">visibility</span>
+      </button>
+    </div>
+    <div id="enc-err" style="display:none;color:var(--red);font-size:var(--fs-sm);margin-top:6px"></div>
+    <div class="modal-actions" style="margin-top:16px">
+      <button class="btn btn-danger" id="enc-clear-data" onclick="clearAppData()">Clear data</button>
+      <button class="btn btn-primary" id="enc-action" onclick="submitEnc()">Unlock</button>
+    </div>
+  </div>
+</div>
+<!-- data folder picker; the drives are filled in by renderer.js -->
+<div class="overlay" id="m-datadir" data-backdrop-close="false">
+  <div class="modal" style="width:430px">
+    <div class="modal-title" style="font-size:var(--fs-lg);margin-bottom:6px">Where should accounts be saved?</div>
+    <div class="modal-sub" id="dd-current" style="font-size:var(--fs-md);margin-bottom:0"></div>
+    <div id="dd-drives" style="display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 0"></div>
+    <input type="text" class="sr-input" id="dd-path" placeholder="or paste a folder path, e.g. D:\VantaData" style="width:100%;margin-top:10px" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')saveDataDirChoice()"/>
+    <div style="display:flex;align-items:center;gap:6px;margin-top:10px">
+      <input type="checkbox" id="dd-ask" style="width:auto"/>
+      <label for="dd-ask" style="font-size:var(--fs-sm)">Ask which folder every start</label>
+    </div>
+    <div id="dd-err" style="display:none;color:var(--red);font-size:var(--fs-sm);margin-top:6px"></div>
+    <div class="modal-sub" style="font-size:var(--fs-sm);margin-top:10px">A stick used on more than one PC needs an encryption key - the default key only works for this Windows user.</div>
+    <div class="modal-actions" style="margin-top:14px">
+      <button class="btn btn-ghost" onclick="chooseDataDir(null)">Use this PC</button>
+      <button class="btn btn-primary" onclick="saveDataDirChoice()">Continue here</button>
+    </div>
+  </div>
+</div>
+<!-- login modal -->
+<div class="overlay" id="m-login" data-backdrop-close="true">
+  <div class="modal" onclick="event.stopPropagation()" style="width:440px">
+    <button class="modal-x" onclick="cancelLogin()" aria-label="Close">&times;</button>
+    <div class="modal-title">Add an account</div>
+    <div class="modal-sub">Cookies are encrypted and stay on this PC.</div>
+    <div class="gv-seg login-tabs" id="login-tabs">
+      <button data-panel="choose" onclick="backToChoose()">Sign in with Roblox</button>
+      <button data-panel="creds" onclick="showCredsPanel()">Password</button>
+      <button data-panel="cookie" onclick="showCookiePanel()">Paste a cookie</button>
+    </div>
+    <div id="login-panel-choose">
+      <p class="login-lead">A Roblox window opens. Passkeys and 2-step verification work there.</p>
+      <button class="btn btn-primary login-cta" onclick="startBrowserLogin()"><span class="material-icons-round">open_in_new</span>Open Roblox sign-in</button>
+    </div>
+    <!-- Step 2c: username & password -->
+    <div id="login-panel-creds" style="display:none">
+      <p class="login-lead">Signs in on Roblox for you. Your password is only used for this and isn't saved.</p>
+      <div class="field" style="margin-bottom:8px">
+        <input type="text" id="creds-username" placeholder="Username" aria-label="Roblox username" onkeydown="if(event.key==='Enter')document.getElementById('creds-password').focus()"/>
+      </div>
+      <div class="field" style="margin-bottom:4px">
+        <input type="password" id="creds-password" placeholder="Password" aria-label="Roblox password" onkeydown="if(event.key==='Enter')addByCreds()"/>
+      </div>
+    </div>
+    <!-- Step 2a: browser login waiting -->
+    <div id="login-panel-browser" style="display:none">
+      <!-- Downloading Chrome -->
+      <div id="login-dl" style="display:none">
+        <div style="font-size:var(--fs-sm);font-weight:500;color:var(--t1);margin-bottom:10px">Downloading Chrome…</div>
+        <div style="background:var(--s3);border-radius:var(--r-xs);height:6px;overflow:hidden;margin-bottom:6px">
+          <div id="dl-bar" style="height:100%;background:var(--ac);width:0%;transition:width .3s;border-radius:var(--r-xs)"></div>
+        </div>
+        <div style="font-size:var(--fs-xs);color:var(--t3)">First time only: <span id="dl-pct">0%</span></div>
+      </div>
+      <!-- Waiting for login -->
+      <div id="login-waiting" class="login-wait" style="display:none">
+        <div class="spin" style="width:18px;height:18px;border-width:2.5px;color:var(--ac)"></div>
+        <p>Waiting for login…<br/><span style="font-size:var(--fs-sm);color:var(--t2);font-weight:500">Sign in on the Roblox window that just opened.</span></p>
+      </div>
+    </div>
+    <!-- Step 2b: cookie input -->
+    <div id="login-panel-cookie" style="display:none">
+      <p class="login-lead">Paste the account's <code>.ROBLOSECURITY</code> cookie.</p>
+      <div class="field" style="margin-bottom:4px">
+        <input type="password" id="cookie-input" placeholder="_|WARNING:-DO-NOT-SHARE-THIS--Roblox..." aria-label=".ROBLOSECURITY cookie" onkeydown="if(event.key==='Enter')addByCookie()"/>
+      </div>
+      <div style="font-size:var(--fs-xs);color:var(--t3)">F12 → Application → Cookies → roblox.com → .ROBLOSECURITY</div>
+    </div>
+    <div class="mst hidden" id="login-status"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost login-cta" id="btn-login-cancel" style="display:none" onclick="cancelLogin()">Cancel</button>
+      <button class="btn btn-primary login-cta" id="btn-cookie-add" style="display:none" onclick="addByCookie()">
+        <span class="material-icons-round" style="font-size:15px">check</span>Add Account
+      </button>
+      <button class="btn btn-primary login-cta" id="btn-creds-add" style="display:none" onclick="addByCreds()">
+        <span class="material-icons-round" style="font-size:15px">login</span>Sign In
+      </button>
+    </div>
+  </div>
+</div>
+<!-- Package modal -->
+<div class="overlay" id="m-package" data-backdrop-close="false">
+  <div class="modal pm" onclick="event.stopPropagation()" style="width:440px;padding:0">
+    <div class="pm-head">
+      <div class="pm-title" id="pkg-modal-title">New group</div>
+      <div class="pm-subtle">Launch the whole set in one click from the Groups tab.</div>
+    </div>
+    <div class="pm-body">
+      <div class="pm-field-label">Group name</div>
+      <input type="text" id="in-pkg-name" class="pm-input" placeholder="e.g. Farm Squad or Trading Alts" aria-label="Group name"/>
+      <div class="pm-section">
+        <span class="pm-field-label" style="margin:0">Accounts</span>
+        <span class="pm-count" id="pkg-count">0 selected</span>
+      </div>
+      <div class="pkg-account-picker" id="pkg-account-picker" onchange="updatePkgCount()"></div>
+    </div>
+    <div class="pm-foot">
+      <button class="btn btn-ghost" onclick="closeModal('m-package')">Cancel</button>
+      <button class="btn btn-primary" onclick="savePackageModal()"><span class="material-icons-round">save</span>Save group</button>
+    </div>
+  </div>
+</div>
+<!-- Edit modal -->
+<div class="overlay" id="m-edit" data-backdrop-close="false">
+  <div class="modal" onclick="event.stopPropagation()" style="width:440px">
+    <button class="modal-x" onclick="closeModal('m-edit')" aria-label="Close">&times;</button>
+    <div class="edit-head">
+      <div class="edit-av" id="edit-av"></div>
+      <div class="edit-head-text">
+        <div class="modal-title" id="edit-head-name"></div>
+        <div class="edit-head-meta" id="edit-head-meta"></div>
+      </div>
+    </div>
+    <div class="gv-seg login-tabs" id="edit-tabs">
+      <button data-tab="details" onclick="editTab('details')">Details</button>
+      <button data-tab="launch" onclick="editTab('launch')">Launching</button>
+      <button data-tab="perf" onclick="editTab('perf')">Performance</button>
+    </div>
+    <div id="edit-panel-details">
+      <div class="field">
+        <label for="in-nickname">Alias</label>
+        <input type="text" id="in-nickname" placeholder="e.g. MainAlt or FarmBot"/>
+      </div>
+      <div class="field">
+        <label for="in-tag">Tag</label>
+        <div class="tag-row">
+          <input type="text" id="in-tag" maxlength="12" placeholder="None"/>
+          <button type="button" class="tag-chip" onclick="setEditTag('MAIN')">MAIN</button>
+          <button type="button" class="tag-chip" onclick="setEditTag('ALT')">ALT</button>
+          <button type="button" class="tag-chip" onclick="setEditTag('FARM')">FARM</button>
+        </div>
+      </div>
+      <div class="field">
+        <label for="in-description">Description</label>
+        <textarea id="in-description" placeholder="Personal note..."></textarea>
+      </div>
+    </div>
+    <div id="edit-panel-launch" style="display:none">
+      <div class="field">
+        <label for="in-target">Game ID or link</label>
+        <input type="text" id="in-target" placeholder="e.g. 6872265039 or a private server link"/>
+      </div>
+      <div class="field">
+        <label for="in-follow">Follow a user</label>
+        <div style="display:flex;gap:8px;align-items:stretch">
+          <input type="text" id="in-follow" placeholder="Username" style="flex:1;min-width:0" onkeydown="if(event.key==='Enter'){event.preventDefault();followUserLookup();}"/>
+          <button class="btn btn-ghost" id="follow-btn" style="flex-shrink:0;padding:0 16px" onclick="followUserLookup()">
+            <span class="material-icons-round" style="font-size:15px">person_search</span><span>Find</span>
+          </button>
+        </div>
+        <div class="field-hint" id="follow-status">Finds the server they're in and fills the target above.</div>
+      </div>
+      <div class="field">
+        <label for="in-ramlimit">RAM limit (MB)</label>
+        <input type="number" id="in-ramlimit" min="0" max="65536" step="256" placeholder="Use the global limit"/>
+        <div class="field-hint" id="ramlimit-hint">Empty or 0 uses the limit from Settings. Minimum 512.</div>
+      </div>
+    </div>
+    <div id="edit-panel-perf" style="display:none">
+      <div class="field">
+        <label for="in-launch-fps">FPS cap</label>
+        <select id="in-launch-fps" class="field-select"></select>
+      </div>
+      <div class="field">
+        <label for="in-launch-gfx">Graphics quality</label>
+        <select id="in-launch-gfx" class="field-select"></select>
+      </div>
+      <div class="field">
+        <label>Window after it starts</label>
+        <div class="gv-seg edit-win-seg" id="in-launch-window">
+          <button type="button" data-v="" onclick="setEditWindow('')">Default</button>
+          <button type="button" data-v="normal" onclick="setEditWindow('normal')">Normal</button>
+          <button type="button" data-v="small" onclick="setEditWindow('small')">Small</button>
+          <button type="button" data-v="minimized" onclick="setEditWindow('minimized')">Minimized</button>
+          <button type="button" data-v="hidden" onclick="setEditWindow('hidden')">Headless</button>
+        </div>
+      </div>
+      <div class="field">
+        <label>Advanced graphics</label>
+        <div class="gv-seg edit-win-seg" id="in-launch-adv">
+          <button type="button" data-v="" onclick="setEditAdv('')">Same as Settings</button>
+          <button type="button" data-v="default" onclick="setEditAdv('default')">Roblox default</button>
+        </div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-primary login-cta" onclick="saveEdit()">Save changes</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<div class="av-tip" id="av-tip">
+  <div class="av-tip-top">
+    <div class="av-tip-av" id="av-tip-av">?</div>
+    <div class="av-tip-id">
+      <div class="av-tip-name" id="av-tip-name">-</div>
+      <div class="av-tip-uname" id="av-tip-uname">-</div>
+    </div>
+  </div>
+  <div class="av-tip-row">
+    <span class="material-icons-round">event</span>
+    <span id="av-tip-created">Loading…</span>
+  </div>
+</div>
+<script src="tauri-bridge.js"></script>
+<script src="renderer.js"></script>
+<script src="game-page.js"></script>
+<!-- help modal -->
+<!-- auto layout -->
+<div class="overlay" id="m-layout" data-backdrop-close="true" onclick="if(event.target===this)closeModal('m-layout')">
+  <div class="modal" onclick="event.stopPropagation()" style="width:480px">
+    <div class="modal-title">Auto layout</div>
+    <div class="modal-sub" style="margin-bottom:0">Lines your running Roblox windows up on this screen. Minimized windows are skipped.</div>
+    <div class="lay-field">
+      <div class="lay-label">Window size</div>
+      <div class="lay-opts">
+        <button class="lay-opt" data-g="size" data-v="tiny" onclick="layPick('size','tiny')">Tiny<small>320 × 180</small></button>
+        <button class="lay-opt" data-g="size" data-v="small" onclick="layPick('size','small')">Small<small>480 × 270</small></button>
+        <button class="lay-opt" data-g="size" data-v="medium" onclick="layPick('size','medium')">Medium<small>640 × 360</small></button>
+        <button class="lay-opt" data-g="size" data-v="large" onclick="layPick('size','large')">Large<small>960 × 540</small></button>
+        <button class="lay-opt" data-g="size" data-v="custom" onclick="layPick('size','custom')">Custom</button>
+      </div>
+      <div class="lay-custom" id="lay-custom">
+        <input class="sr-input" id="lay-w" type="number" min="160" max="1280" inputmode="numeric" aria-label="Width" oninput="layCustom()"/>
+        <span>×</span>
+        <input class="sr-input" id="lay-h" type="number" min="90" max="720" inputmode="numeric" aria-label="Height" oninput="layCustom()"/>
+        <span>px, 160 × 90 to 1280 × 720</span>
+      </div>
+    </div>
+    <div class="lay-field">
+      <div class="lay-label">Start from</div>
+      <div class="lay-opts">
+        <button class="lay-opt" data-g="corner" data-v="0" onclick="layPick('corner',0)">Top left</button>
+        <button class="lay-opt" data-g="corner" data-v="1" onclick="layPick('corner',1)">Top right</button>
+        <button class="lay-opt" data-g="corner" data-v="2" onclick="layPick('corner',2)">Bottom left</button>
+        <button class="lay-opt" data-g="corner" data-v="3" onclick="layPick('corner',3)">Bottom right</button>
+      </div>
+    </div>
+    <div class="lay-field">
+      <div class="lay-label">Space between windows</div>
+      <div class="lay-opts">
+        <button class="lay-opt" data-g="gap" data-v="0" onclick="layPick('gap',0)">None</button>
+        <button class="lay-opt" data-g="gap" data-v="4" onclick="layPick('gap',4)">Small</button>
+        <button class="lay-opt" data-g="gap" data-v="12" onclick="layPick('gap',12)">Wide</button>
+      </div>
+    </div>
+    <div class="lay-field">
+      <div class="lay-label">Accounts</div>
+      <div class="lay-accts" id="lay-accts"></div>
+    </div>
+    <div class="lay-fit" id="lay-fit"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="lay-undo" onclick="layoutUndo()" style="margin-right:auto;display:none">Put windows back</button>
+      <button class="btn btn-ghost" onclick="closeModal('m-layout')">Cancel</button>
+      <button class="btn btn-primary" id="lay-go" onclick="layoutApply()">Line up</button>
+    </div>
+  </div>
+</div>
+<div class="overlay" id="m-help" data-backdrop-close="true" onclick="if(event.target===this)closeModal('m-help')">
+  <div class="modal" onclick="event.stopPropagation()" style="width:380px">
+    <div class="modal-title">How to use</div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin:14px 0">
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">person_add</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Add Account</div><div style="font-size:var(--fs-sm);color:var(--t2)">Click Add Account in the sidebar. Sign in via browser or paste your <code style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);background:var(--s3);padding:1px 5px;border-radius:var(--r-xs)">.ROBLOSECURITY</code> cookie.</div></div>
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">rocket_launch</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Launch</div><div style="font-size:var(--fs-sm);color:var(--t2)">Click Start on any card. Set a game ID, private server link, or <code style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);background:var(--s3);padding:1px 5px;border-radius:var(--r-xs)">placeId:jobId</code> via the edit button to launch directly into a game or specific server.</div></div>
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">more_horiz</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Right-click a card</div><div style="font-size:var(--fs-sm);color:var(--t2)">Kill the instance, copy the user ID/username/cookie, or open the account logged in in a real browser.</div></div>
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">tune</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Mixer</div><div style="font-size:var(--fs-sm);color:var(--t2)">Set graphics quality, FPS cap, and volume for every instance. Applies on next launch.</div></div>
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">shuffle</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Generator</div><div style="font-size:var(--fs-sm);color:var(--t2)">Paste a BloxGen (<code style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);background:var(--s3);padding:1px 5px;border-radius:var(--r-xs)">BLOX-</code>) or Altgen (<code style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);background:var(--s3);padding:1px 5px;border-radius:var(--r-xs)">MG_</code>) API key and click Generate to create an alt account.</div></div>
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">bolt</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Anti-AFK &amp; RAM trim</div><div style="font-size:var(--fs-sm);color:var(--t2)">Toggle in Settings to keep instances from idle-kicking and free memory automatically.</div></div>
+      </div>
+      <!-- Explaining this where users actually look costs one row and saves a
+           lot of "is this a virus" reports. -->
+      <div style="display:flex;gap:12px;align-items:flex-start">
+        <span class="material-icons-round" style="font-size:16px;color:var(--ac);margin-top:1px;flex-shrink:0">shield</span>
+        <div><div style="font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:2px">Antivirus warnings</div><div style="font-size:var(--fs-sm);color:var(--t2)">Some scanners flag <code style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);background:var(--s3);padding:1px 5px;border-radius:var(--r-xs)">RobloxNative.exe</code>. Running two Roblox clients at once requires closing Roblox's single-instance lock, which looks like a cheat tool to heuristic scanners. It's a false positive, the helper is one readable C# file in the repo, and the app isn't code-signed so nothing vouches for it automatically.</div></div>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-primary" onclick="closeModal('m-help')">Got it</button>
+    </div>
+  </div>
+</div>
+</body>
+</html>
