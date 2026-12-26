@@ -969,9 +969,9 @@ fn validate_target(target: &Path, current: &Path) -> Result<(), String> {
     if !target.is_absolute() {
         return Err(format!("\"{}\" is not an absolute path", target.display()));
     }
-    // A drive root is its own parent. Counting components won't do it: "C:\" is
-    // Prefix + RootDir, which looks like a real folder's depth.
-    if target.parent().is_some_and(|p| p == target) {
+    // No parent means a root: "C:\", "\", "\\nas\share". Counting components
+    // won't find it, since "C:\" is Prefix + RootDir and looks as deep as a real folder.
+    if target.parent().is_none() {
         return Err("pick a folder inside the drive, not the drive root".into());
     }
     if target == current || target.starts_with(current) {
