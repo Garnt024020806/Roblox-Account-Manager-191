@@ -479,11 +479,18 @@ impl HistoryStore {
             .into_iter()
             .map(|mut e| {
                 for field in HISTORY_SECRET_FIELDS {
-                    let opened = str_field(&e, field)
-                        .filter(|v| !v.is_empty())
-                        .map(|v| cipher.open(v).unwrap_or_default());
-                    if let (Some(p), Some(obj)) = (opened, e.as_object_mut()) {
-                        obj.insert(field.into(), Value::String(p));
+                    let sealed = str_field(&e, field)
+                        .filter(|v| !v.is_empty() && is_encrypted(v))
+                        .map(str::to_owned);
+                    let Some(text) = sealed else { continue };
+                    // What cannot be opened stays exactly as it is on disk. Blanking
+                    // it here looked tidy and destroyed the history: the next save
+                    // wrote the blank over the only copy of that password, which is
+                    // the accounts-file bug in a smaller file.
+                    if let Some(plain) = cipher.open(&text) {
+                        if let Some(obj) = e.as_object_mut() {
+                            obj.insert(field.into(), Value::String(plain));
+                        }
                     }
                 }
                 e
@@ -561,12 +568,32 @@ fn backup_dir_for(dir: &Path, now: &str) -> PathBuf {
         .join(format!("{}-backup-{}", name, now))
 }
 
+/// Two wipes in the same second each get their own copy: the timestamp is only
+/// accurate to a second, and the second copy is usually the emptier one, so
+/// letting it land on the first would throw away the accounts it just saved.
+fn unique_backup_dir(base: &Path) -> PathBuf {
+    if !base.exists() {
+        return base.to_path_buf();
+    }
+    let name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "multiroblox-backup".into());
+    (2..=99)
+        .map(|n| base.with_file_name(format!("{name}-{n}")))
+        .find(|c| !c.exists())
+        .unwrap_or_else(|| base.to_path_buf())
+}
+
 /// Best-effort copy kept because a wipe cannot be undone, and the button that
 /// runs it is reachable from the screen a locked-out user lands on. Returns
-/// `None` when nothing could be copied, and the wipe still runs in that case so
-/// starting over stays possible on a folder that is itself unreadable.
+/// `None` when nothing could be copied; whether that stops the wipe is
+/// `wipe_app_data`'s call, made per file rather than overall.
 fn back_up_before_wipe(dir: &Path) -> Option<PathBuf> {
-    let to = backup_dir_for(dir, &chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
+    let to = unique_backup_dir(&backup_dir_for(
+        dir,
+        &chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
+    ));
     let mut copied = false;
     for name in DATA_FILES {
         let src = dir.join(name);
@@ -581,19 +608,36 @@ fn back_up_before_wipe(dir: &Path) -> Option<PathBuf> {
     copied.then_some(to)
 }
 
+/// Whether a wipe may go ahead: either there is no accounts file to lose, or the
+/// copy of it is already sitting safe next to the folder.
+fn wipe_is_safe(has_accounts: bool, backup: Option<&Path>) -> bool {
+    !has_accounts || backup.is_some_and(|b| b.join("accounts.json").is_file())
+}
+
 /// Deletes the app-data folder with every store locked, then resets all
-/// in-memory copies so nothing written before the wipe can resurface.
-pub fn wipe_app_data(dir: &Path) -> std::io::Result<()> {
+/// in-memory copies so nothing written before the wipe can resurface. Answers
+/// with where the copy went, so the UI can name it instead of promising one.
+pub fn wipe_app_data(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     ACCOUNTS.reset_with(|| {
         let _history = lock(&GENHISTORY.file.lock);
         let _packages = lock(&PACKAGES.lock);
-        if let Some(b) = back_up_before_wipe(dir) {
+        let backup = back_up_before_wipe(dir);
+        // The accounts file is the one thing nobody can rebuild, and this button
+        // is a single click from gone. Refusing to delete without a copy is the
+        // difference between "clear data" and losing the list for good; starting
+        // over is still possible by deleting the folder in Explorer.
+        if !wipe_is_safe(dir.join("accounts.json").is_file(), backup.as_deref()) {
+            return Err(std::io::Error::other(
+                "could not save a copy of the accounts, so nothing was deleted. Make room on this disk, or delete the folder yourself if you meant to start over.",
+            ));
+        }
+        if let Some(b) = &backup {
             eprintln!("[storage] data cleared, copy kept at {}", b.display());
         }
         let out = crate::settings::reset_with(|| std::fs::remove_dir_all(dir));
         jsonfile::forget_unreadable();
         invalidate_decrypted();
-        out
+        out.map(|()| backup)
     })
 }
 
@@ -800,6 +844,32 @@ mod tests {
     }
 
     #[test]
+    fn a_history_entry_that_will_not_decrypt_keeps_its_stored_text() {
+        fn path() -> PathBuf {
+            dir_cached("hist-locked").join("genhistory.json")
+        }
+        jsonfile::write_atomic(
+            &path(),
+            r#"[{"username":"u1","password":"gs:z:hidden","cookie":"gs:z:bc"}]"#,
+        )
+        .unwrap();
+        let h = HistoryStore {
+            file: ListFile::new(path),
+        };
+        let c = Fake::new(); // this fake key is "a", so "z" entries cannot open
+        let out = h.read(&c);
+        assert_eq!(
+            out[0]["password"], "gs:z:hidden",
+            "reading with the wrong key must not blank the entry"
+        );
+        h.write(&c, out).unwrap();
+        assert_eq!(
+            disk(&path())[0]["password"], "gs:z:hidden",
+            "and the save must still hold the text that can be recovered later"
+        );
+    }
+
+    #[test]
     fn wipe_backup_lands_beside_not_inside_the_folder() {
         let d = dir("wipe-backup").join("multiroblox");
         std::fs::create_dir_all(&d).unwrap();
@@ -808,6 +878,41 @@ mod tests {
             b,
             d.parent().unwrap().join("multiroblox-backup-20261226-173428")
         );
+    }
+
+    #[test]
+    fn a_second_wipe_in_the_same_second_gets_its_own_copy() {
+        let d = dir("backup-clash");
+        let base = d.join("multiroblox");
+        std::fs::create_dir_all(&base).unwrap();
+        let stamp = "20261226-173428";
+        let first = unique_backup_dir(&backup_dir_for(&base, stamp));
+        std::fs::create_dir_all(&first).unwrap();
+        let second = unique_backup_dir(&backup_dir_for(&base, stamp));
+        assert_eq!(second, d.join("multiroblox-backup-20261226-173428-2"));
+        assert_ne!(
+            first, second,
+            "the copy that holds the accounts must not be the one replaced"
+        );
+    }
+
+    #[test]
+    fn a_folder_with_nothing_to_lose_needs_no_copy() {
+        assert!(wipe_is_safe(false, None));
+    }
+
+    #[test]
+    fn a_wipe_stops_until_the_accounts_file_is_safely_copied() {
+        let d = dir("wipe-guard");
+        let half = d.join("backup");
+        std::fs::create_dir_all(&half).unwrap();
+        assert!(!wipe_is_safe(true, None), "no copy folder at all");
+        assert!(
+            !wipe_is_safe(true, Some(&half)),
+            "a copy folder that is missing accounts.json is no copy"
+        );
+        std::fs::write(half.join("accounts.json"), r#"[{"id":"1"}]"#).unwrap();
+        assert!(wipe_is_safe(true, Some(&half)));
     }
 
     #[test]
