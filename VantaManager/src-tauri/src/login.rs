@@ -99,6 +99,7 @@ async fn download_into(
     let versions_json: Value = state
         .http
         .get("https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json")
+        .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
@@ -116,13 +117,16 @@ async fn download_into(
         "https://storage.googleapis.com/chrome-for-testing-public/{}/{}/chrome-{}.zip",
         version, platform, platform
     );
-    let mut resp = state
-        .http
-        .get(&url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?;
+    // The shared client only bounds the connection attempt, so a socket that goes
+    // quiet after it is open never answers again. A stalled download has to end as a
+    // failed download he can retry, not a progress bar parked at 43% until the
+    // machine is rebooted. Per chunk, because the whole ~150 MB file legitimately
+    // takes longer than any idle timeout on a slow link.
+    let idle = std::time::Duration::from_secs(60);
+    let mut resp = match tokio::time::timeout(idle, state.http.get(&url).send()).await {
+        Err(_) => return Err("the server took too long to answer".into()),
+        Ok(r) => r.and_then(reqwest::Response::error_for_status).map_err(|e| e.to_string())?,
+    };
     let total = resp.content_length().unwrap_or(0);
 
     let zip_path = staging.join("chrome.zip");
@@ -131,7 +135,14 @@ async fn download_into(
         .map_err(|e| e.to_string())?;
     let mut downloaded: u64 = 0;
     let mut last_percent = 0;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+    loop {
+        let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
+            Err(_) => return Err(format!("the download stopped after {} MB", downloaded / 1_048_576)),
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(None)) => None,
+            Ok(Ok(Some(bytes))) => Some(bytes),
+        };
+        let Some(chunk) = chunk else { break };
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         downloaded += chunk.len() as u64;
         if total > 0 {
