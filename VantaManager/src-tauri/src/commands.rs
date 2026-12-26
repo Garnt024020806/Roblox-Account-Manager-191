@@ -870,23 +870,57 @@ pub fn data_is_empty(dir: &Path) -> bool {
     }
 }
 
+/// `GetDriveTypeW` answers a plain u32 here (windows 0.58 keeps the DRIVE_*
+/// constants in another module), so the codes are spelled out.
 #[cfg(windows)]
 fn drive_kind(root: &str) -> &'static str {
-    use windows::Win32::Storage::FileSystem::{
-        GetDriveTypeW, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_REMOVABLE,
-    };
-    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
-    match unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) } {
-        DRIVE_REMOVABLE => "usb",
-        DRIVE_REMOTE => "network",
-        DRIVE_FIXED => "disk",
+    match drive_type(root) {
+        2 => "usb",
+        3 => "disk",
+        4 => "network",
         _ => "other",
     }
+}
+
+#[cfg(windows)]
+fn drive_type(root: &str) -> u32 {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { GetDriveTypeW(windows::core::PCWSTR(wide.as_ptr())) }
 }
 
 #[cfg(not(windows))]
 fn drive_kind(_root: &str) -> &'static str {
     "other"
+}
+
+/// Gigabytes free for this user; `GetDiskFreeSpaceExW` rather than a std call
+/// because there is no stable one (`std::fs::available_space` was never
+/// stabilised) and adding a crate for a number in a label is not worth it.
+#[cfg(windows)]
+fn free_gb(root: &str) -> f64 {
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            windows::core::PCWSTR(wide.as_ptr()),
+            Some(&mut free),
+            None,
+            None,
+        )
+    }
+    .is_ok()
+    {
+        free as f64 / 1_073_741_824.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(not(windows))]
+fn free_gb(_root: &str) -> f64 {
+    0.0
 }
 
 /// Every reachable drive letter, with the free space shown so a stick is
@@ -904,11 +938,10 @@ fn list_drives() -> Vec<Value> {
             if kind == "other" {
                 return None;
             }
-            let free_gb = std::fs::available_space(&path).unwrap_or(0) as f64 / 1_073_741_824.0;
             Some(json!({
                 "root": root,
                 "kind": kind,
-                "freeGb": (free_gb * 10.0).round() / 10.0,
+                "freeGb": (free_gb(&root) * 10.0).round() / 10.0,
             }))
         })
         .collect()
@@ -936,7 +969,9 @@ fn validate_target(target: &Path, current: &Path) -> Result<(), String> {
     if !target.is_absolute() {
         return Err(format!("\"{}\" is not an absolute path", target.display()));
     }
-    if target.components().count() < 2 {
+    // A drive root is its own parent. Counting components won't do it: "C:\" is
+    // Prefix + RootDir, which looks like a real folder's depth.
+    if target.parent().is_some_and(|p| p == target) {
         return Err("pick a folder inside the drive, not the drive root".into());
     }
     if target == current || target.starts_with(current) {
