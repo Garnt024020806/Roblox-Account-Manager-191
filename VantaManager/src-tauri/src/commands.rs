@@ -829,7 +829,15 @@ pub async fn clear_app_data(app: AppHandle, state: State<'_, AppState>) -> Resul
     // Re-extracts the embedded helper into the now-empty folder and starts
     // exactly one again, holding the mutex as before.
     crate::native::start_mutex_holder(&app, &state).await;
-    Ok(ok_reply(result))
+    match result {
+        // The copy folder is named back to him because the confirm text cannot
+        // promise one in advance: a full disk stops the wipe instead.
+        Ok(backup) => Ok(json!({
+            "ok": true,
+            "backup": backup.map(|p| p.to_string_lossy().to_string()),
+        })),
+        Err(e) => Ok(json!({ "ok": false, "error": e })),
+    }
 }
 
 // ---- misc ----
@@ -858,16 +866,6 @@ pub fn app_version() -> &'static str {
 /// is machine-local and does not travel with the stick.
 pub fn data_is_portable(current: &Path, exe_dir: Option<&Path>) -> bool {
     exe_dir.is_some_and(|e| current == crate::paths::portable_dir(e))
-}
-
-/// "Nothing saved here." A file that exists but can't be read is not empty, so
-/// the picker stays away from an install that does hold accounts.
-pub fn data_is_empty(dir: &Path) -> bool {
-    let file = dir.join("accounts.json");
-    match std::fs::read_to_string(&file) {
-        Ok(text) => text.trim_start_matches('\u{feff}').trim() == "[]",
-        Err(_) => !file.exists(),
-    }
 }
 
 /// `GetDriveTypeW` answers a plain u32 here (windows 0.58 keeps the DRIVE_*
@@ -923,17 +921,31 @@ fn free_gb(_root: &str) -> f64 {
     0.0
 }
 
+/// Drive letters Windows reports right now. `GetLogicalDrives` reads a bitmask
+/// the kernel keeps in memory, so it answers instantly even when a slot is empty.
+/// Asking a path about a letter nobody mounted is what can block for seconds.
+#[cfg(windows)]
+fn present_letters() -> Vec<char> {
+    use windows::Win32::Storage::FileSystem::GetLogicalDrives;
+    let mask = unsafe { GetLogicalDrives() };
+    ('A'..='Z')
+        .filter(|c| mask & (1 << (*c as u32 - 'A' as u32)) != 0)
+        .collect()
+}
+
+#[cfg(not(windows))]
+fn present_letters() -> Vec<char> {
+    Vec::new()
+}
+
 /// Every reachable drive letter, with the free space shown so a stick is
 /// recognisable. The volume label is left out: it needs another FFI call with
 /// five out-params for text nobody picks a folder by.
 fn list_drives() -> Vec<Value> {
-    ('A'..='Z')
+    present_letters()
+        .into_iter()
         .filter_map(|c| {
             let root = format!("{c}:\\");
-            let path = PathBuf::from(&root);
-            if !path.exists() {
-                return None;
-            }
             let kind = drive_kind(&root);
             if kind == "other" {
                 return None;
@@ -954,26 +966,91 @@ fn data_candidate(root: &str) -> Option<PathBuf> {
     ["data", "VantaData"]
         .iter()
         .map(|name| Path::new(root).join(name))
-        .find(|dir| dir.is_dir() && !data_is_empty(dir))
+        .find(|dir| dir.is_dir() && !crate::paths::data_is_empty(dir))
 }
 
+/// A recorded folder counts as the user's choice only while it is there. One
+/// pointing at an unplugged stick is reported apart, so the picker can name the
+/// folder that is missing instead of booting into the fallback with a blank list.
+fn split_recorded(recorded: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+    match recorded {
+        Some(r) if r.is_dir() => (Some(r.to_path_buf()), None),
+        Some(r) => (None, Some(r.to_path_buf())),
+        None => (None, None),
+    }
+}
+
+/// Async, and the drive walk runs on a blocking thread with a deadline: an empty
+/// card reader or a dead network share can hold one probe for seconds, and this
+/// answers before the startup picker is drawn. No drive buttons is a survivable
+/// answer — the path box and "Use this PC" still work.
 #[tauri::command]
-pub fn data_info() -> Value {
+pub async fn data_info() -> Value {
     let current = crate::paths::app_data_dir();
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let exe_dir = crate::paths::exe_dir();
+    let drives = match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::task::spawn_blocking(list_drives),
+    )
+    .await
+    {
+        Ok(Ok(d)) => d,
+        _ => Vec::new(),
+    };
+    let (recorded, stale) = split_recorded(crate::paths::read_pointer().as_deref());
     json!({
         "current": current.to_string_lossy(),
         "portable": data_is_portable(&current, exe_dir.as_deref()),
-        "empty": data_is_empty(&current),
-        "drives": list_drives(),
+        "recorded": recorded.map(|p| p.to_string_lossy().to_string()),
+        "stale": stale.map(|p| p.to_string_lossy().to_string()),
+        "empty": crate::paths::data_is_empty(&current),
+        "drives": drives,
     })
+}
+
+/// Comparable spelling of a folder path. The deepest part that exists goes
+/// through `canonicalize`, which settles `..`, short names and (on Windows) letter
+/// case, and the not-there-yet tail is re-joined from the end. Both sides of every
+/// comparison go through here, so a canonical and a typed spelling of one folder
+/// cannot answer as two — which is what the nesting checks below depend on.
+fn path_key(p: &Path) -> String {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = p;
+    while cursor.file_name().is_some() && std::fs::metadata(cursor).is_err() {
+        tail.push(cursor.file_name().unwrap().to_os_string());
+        cursor = cursor.parent().unwrap_or(cursor);
+    }
+    let mut full = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for name in tail.iter().rev() {
+        full.push(name);
+    }
+    let text = full
+        .to_string_lossy()
+        .trim_end_matches(std::path::is_separator)
+        .to_string();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn same_folder(a: &Path, b: &Path) -> bool {
+    path_key(a) == path_key(b)
+}
+
+/// True when `a` sits somewhere under `b`. Only the string prefix is checked, so
+/// `D:\data` and `D:\database` stay two folders.
+fn is_inside(a: &Path, b: &Path) -> bool {
+    let (ka, kb) = (path_key(a), path_key(b));
+    ka.strip_prefix(&kb)
+        .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
 }
 
 /// Stops the obvious mistakes before anything is recorded: a drive root would
 /// collect RobloxNative.exe and a ~200 MB Chrome download at the top of a
-/// volume, and a folder inside the active one nests the data in itself.
+/// volume, and either nesting direction leaves two folders that both look like
+/// the account list.
 fn validate_target(target: &Path, current: &Path) -> Result<(), String> {
     if !target.is_absolute() {
         return Err(format!("\"{}\" is not an absolute path", target.display()));
@@ -983,9 +1060,15 @@ fn validate_target(target: &Path, current: &Path) -> Result<(), String> {
     if target.parent().is_none() {
         return Err("pick a folder inside the drive, not the drive root".into());
     }
-    if target == current || target.starts_with(current) {
+    if is_inside(target, current) {
         return Err(format!(
             "{} is inside the folder already in use",
+            target.display()
+        ));
+    }
+    if is_inside(current, target) {
+        return Err(format!(
+            "{} already holds the folder in use - picking it would leave two copies of the accounts",
             target.display()
         ));
     }
@@ -1001,16 +1084,51 @@ fn validate_target(target: &Path, current: &Path) -> Result<(), String> {
 /// Only when the new folder holds no accounts of its own, so pointing at a
 /// stick that already has a data set reads it instead of replacing it.
 fn needs_data_copy(current: &Path, target: &Path) -> bool {
-    !data_is_empty(current) && data_is_empty(target)
+    !crate::paths::data_is_empty(current) && crate::paths::data_is_empty(target)
 }
 
+/// True for a file that holds nobody's information: an empty JSON list or object,
+/// or nothing at all. Anything else - a real account list, a `Local State` with a
+/// browser key in it - is somebody's data, and so is a file that cannot be read.
+fn holds_nothing(path: &Path) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(text) => matches!(
+            text.trim_start_matches('\u{feff}').trim(),
+            "" | "[]" | "{}"
+        ),
+        // Unreadable, or not text at all: assume it matters.
+        Err(_) => false,
+    }
+}
+
+/// Copies the data files into the target folder, then takes them back out if a
+/// copy fails, so a full disk cannot leave half a data set that the next attempt
+/// would read as "this folder already has accounts". A target file that holds
+/// something is never overwritten: the caller only asks for an empty folder, so
+/// any real file there belongs to a different setup.
 fn copy_data_files(current: &Path, target: &Path) -> Result<(), String> {
+    let mut created: Vec<&str> = Vec::new();
     for name in storage::DATA_FILES {
         let from = current.join(name);
-        if from.is_file() {
-            std::fs::copy(&from, target.join(name))
-                .map_err(|e| format!("could not copy {name}: {e}"))?;
+        if !from.is_file() {
+            continue;
         }
+        let to = target.join(name);
+        let err = if to.exists() && !holds_nothing(&to) {
+            format!("{name} is already saved in that folder")
+        } else {
+            match std::fs::copy(&from, &to) {
+                Ok(_) => {
+                    created.push(name);
+                    continue;
+                }
+                Err(e) => format!("could not copy {name}: {e}"),
+            }
+        };
+        for done in &created {
+            let _ = std::fs::remove_file(target.join(done));
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -1026,15 +1144,34 @@ pub fn data_set_dir(app: AppHandle, path: Option<String>) -> Result<Value, Strin
             return Ok(json!({ "ok": true, "current": current.to_string_lossy() }));
         }
         crate::paths::clear_pointer();
-        app.restart();
+        if data_is_portable(&current, crate::paths::exe_dir().as_deref()) {
+            // Accounts live beside the exe, so that folder wins with or without the
+            // record. Restarting would land in the same place, and a restart that
+            // does nothing teaches the button to lie about what it did.
+            return Ok(json!({ "ok": true, "current": current.to_string_lossy() }));
+        }
+        return restart(&app, &current);
     };
     let target = PathBuf::from(p.trim_matches('"'));
+    if same_folder(&target, &current) {
+        // Re-picking the folder already in use is a keep, not an error: the drive
+        // button offers exactly this path when the exe sits on that drive.
+        return Ok(json!({ "ok": true, "current": current.to_string_lossy() }));
+    }
     validate_target(&target, &current)?;
     if needs_data_copy(&current, &target) {
         copy_data_files(&current, &target)?;
     }
     crate::paths::write_pointer(&target)?;
-    app.restart();
+    restart(&app, &target)
+}
+
+/// `request_restart`, not `restart`: this command runs on the main thread, where
+/// `restart` admits it cannot deliver `RunEvent::Exit` - the event that hands the
+/// CPU caps back to running Roblox clients and stops the helper process.
+fn restart(app: &AppHandle, landing: &Path) -> Result<Value, String> {
+    app.request_restart();
+    Ok(json!({ "ok": true, "current": landing.to_string_lossy() }))
 }
 
 #[cfg(test)]
@@ -1088,16 +1225,6 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_or_bracket_only_accounts_file_reads_as_empty() {
-        let d = tmp("empty");
-        assert!(data_is_empty(&d), "no file at all is an empty install");
-        std::fs::write(d.join("accounts.json"), "[]\n").unwrap();
-        assert!(data_is_empty(&d), "an empty list is an empty install");
-        std::fs::write(d.join("accounts.json"), r#"[{"id":"1"}]"#).unwrap();
-        assert!(!data_is_empty(&d));
-    }
-
-    #[test]
     fn the_portable_flag_is_only_true_for_a_folder_named_data_next_to_the_exe() {
         let exe = tmp("portable");
         assert!(data_is_portable(&exe.join("data"), Some(&exe)));
@@ -1107,8 +1234,21 @@ mod tests {
     }
 
     #[test]
-    fn a_drive_is_pointed_at_the_folder_that_holds_accounts() {
-        let root = tmp("stick");
+    fn a_recorded_folder_that_is_not_there_is_reported_apart() {
+        let d = tmp("split");
+        let gone = d.join("unplugged-stick");
+        assert_eq!(split_recorded(None), (None, None));
+        let (live, stale) = split_recorded(Some(&gone));
+        assert_eq!(live, None, "a folder that is gone is not the user's choice");
+        assert_eq!(stale.as_deref(), Some(gone.as_path()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (live, stale) = split_recorded(Some(&d));
+        assert_eq!(live.as_deref(), Some(d.as_path()));
+        assert_eq!(stale, None);
+    }
+
+    #[test]
+    fn a_drive_is_pointed_at_the_folder_that_holds_accounts() {        let root = tmp("stick");
         let as_str = root.to_string_lossy().to_string();
         assert_eq!(data_candidate(&as_str), None);
         std::fs::create_dir_all(root.join("VantaData")).unwrap();
@@ -1178,5 +1318,78 @@ mod tests {
             !needs_data_copy(&cur, &stick),
             "a folder that already holds accounts keeps them"
         );
+    }
+
+    #[test]
+    fn a_folder_that_already_holds_the_active_one_is_rejected() {
+        // Picking D:\Vanta while the data lives in D:\Vanta\data used to copy the
+        // five files into the parent, leaving two folders that both look complete.
+        let root = tmp("contains");
+        let cur = root.join("data");
+        std::fs::create_dir_all(&cur).unwrap();
+        let e = validate_target(&root, &cur).unwrap_err();
+        assert!(e.contains("already holds"), "{e}");
+    }
+
+    #[test]
+    fn one_folder_spelled_two_ways_is_still_one_folder() {
+        let d = tmp("same");
+        let detour = d.join("..").join(d.file_name().unwrap());
+        assert!(same_folder(&d, &detour), "{detour:?} vs {d:?}");
+        // Names that only share a prefix are different folders, not nested ones.
+        let sibling = tmp("data2");
+        let near = tmp("data");
+        assert!(!is_inside(&sibling, &near), "{sibling:?} is not inside {near:?}");
+        assert!(is_inside(&near.join("sub"), &near));
+    }
+
+    #[test]
+    fn a_file_that_holds_nobody_is_only_an_empty_json_shape() {
+        let d = tmp("holds");
+        std::fs::write(d.join("empty.json"), "").unwrap();
+        assert!(holds_nothing(&d.join("empty.json")));
+        std::fs::write(d.join("list.json"), "[]\n").unwrap();
+        assert!(holds_nothing(&d.join("list.json")));
+        std::fs::write(d.join("obj.json"), " {} ").unwrap();
+        assert!(holds_nothing(&d.join("obj.json")));
+        std::fs::write(d.join("real.json"), r#"[{"id":"1"}]"#).unwrap();
+        assert!(!holds_nothing(&d.join("real.json")));
+        std::fs::write(d.join("junk.bin"), [0xff, 0xfe, 0x00, 0x3f, 0x01]).unwrap();
+        assert!(
+            !holds_nothing(&d.join("junk.bin")),
+            "a file that is not readable text is assumed to matter"
+        );
+    }
+
+    #[test]
+    fn a_copy_refuses_to_replace_a_file_that_holds_something() {
+        let cur = tmp("refuse-cur");
+        std::fs::write(cur.join("accounts.json"), r#"[{"id":"1"}]"#).unwrap();
+        std::fs::write(cur.join("settings.json"), "{}").unwrap();
+        let target = tmp("refuse-target");
+        std::fs::write(target.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        let e = copy_data_files(&cur, &target).unwrap_err();
+        assert!(e.contains("settings.json"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(target.join("settings.json")).unwrap(),
+            r#"{"theme":"dark"}"#,
+            "the folder being moved to keeps what it had"
+        );
+        assert!(
+            !target.join("accounts.json").exists(),
+            "a refused copy takes back the files it had already written"
+        );
+    }
+
+    #[test]
+    fn an_empty_placeholder_file_is_fine_to_write_over() {
+        // The app creates these folders and leaves "[]" in them, so re-picking one
+        // must not be blocked by its own empty file.
+        let cur = tmp("ph-cur");
+        std::fs::write(cur.join("accounts.json"), r#"[{"id":"1"}]"#).unwrap();
+        let target = tmp("ph-target");
+        std::fs::write(target.join("accounts.json"), "[]").unwrap();
+        copy_data_files(&cur, &target).unwrap();
+        assert!(target.join("accounts.json").is_file());
     }
 }
