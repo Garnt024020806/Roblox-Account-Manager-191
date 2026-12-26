@@ -79,16 +79,18 @@ found what reading had not:
   copy folder it made and puts its button back on a refusal; a locked history row shows the chip and no
   peek button; an all-cookies-corrupt folder logs the one plain line.
 
-## Open decisions from that pass (need Garnt, both pre-existing)
+## Fixed after that pass (commit `af3faab`)
 
-- `skipEnc()` and the `#enc-skip` lookup have no button in `m-enc`, so the function can never run. Either
-  the "keep going without a key" button was dropped on purpose (the modal does offer Clear data) or it
-  needs its markup back.
-- The auto-trim countdown is fully written and styled (`paintTrimTimer`, `.strip-timer`, `.strip-timer b`,
-  the 1s tick) but `#strip-trim-left` / `#strip-trim-timer` were never added to the accounts strip, so it
-  has never shown. `git log -S` puts this in the first commit of the snapshot. Adding two elements to the
-  strip header, or deleting the dead code.
-- `genHistCopy` on an entry with no password copies `name:` with the colon.
+- `skipEnc()` had no button. `#enc-skip` ("No key") is back in `m-enc`, shown only in `setup` mode: on a
+  fresh install the modal was otherwise un-closable (`data-backdrop-close="false"`), so the choices were
+  set a key or wipe the data. In `locked` mode it stays hidden, because clearing a key that already
+  sealed accounts would read as a wrong key forever. `skipEnc` now also disables `enc-action`, the same
+  guard `submitEnc` uses, so both buttons cannot run `continueInit` twice.
+- The countdown now has its markup: `#strip-trim-timer` / `#strip-trim-left` sit in the accounts strip
+  header between Anti-AFK and Auto layout, and click opens Settings (`goTo('settings')`) where the
+  toggle lives. `paintTrimTimer` needed no change.
+- `genHistCopy` copies the name alone when there is no readable password, so an entry saved without one
+  no longer pastes as `name:`.
 
 Left as-is after the same pass, deliberately:
 
