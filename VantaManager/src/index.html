@@ -81,6 +81,7 @@ window.DEFAULT_THEME = 'dark';
               <span class="toggle"><input type="checkbox" id="sb-antiafk" onchange="toggleAntiAfk('sb')"/><span class="toggle-trk"></span></span>
             </label>
             <span class="strip-sep" aria-hidden="true"></span>
+            <button class="strip-timer" id="strip-trim-timer" onclick="goTo('settings')" title="Auto trim timing is a Settings option"><span class="material-icons-round">timer</span><b id="strip-trim-left">Off</b></button>
             <div class="view-toggle layout-toggle">
               <button class="vt layout-vt" id="layout-btn" onclick="openAutoLayout()" aria-pressed="false" title="Line up your running windows on this screen"><span class="material-icons-round" id="layout-icon">grid_view</span><span class="vt-lbl" id="layout-label">Auto layout</span></button>
             </div>
@@ -941,6 +942,7 @@ window.DEFAULT_THEME = 'dark';
     </div>
     <div id="enc-err" style="display:none;color:var(--red);font-size:var(--fs-sm);margin-top:6px"></div>
     <div class="modal-actions" style="margin-top:16px">
+      <button class="btn btn-ghost" id="enc-skip" onclick="skipEnc()" style="margin-right:auto" title="Run without an encryption key. Accounts stay readable on this PC and this Windows account only.">No key</button>
       <button class="btn btn-danger" id="enc-clear-data" onclick="clearAppData()">Clear data</button>
       <button class="btn btn-primary" id="enc-action" onclick="submitEnc()">Unlock</button>
     </div>

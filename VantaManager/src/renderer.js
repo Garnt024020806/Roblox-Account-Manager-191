@@ -158,16 +158,17 @@ function showEncModal(mode) {
   if (err) err.style.display = 'none';
   if (inp) inp.value = '';
   if (action) action.disabled = false;
+  // The skip button only belongs on the first-run screen. Once a key exists,
+  // clearing it here would lock the user out of accounts they can still read.
+  if (skip) skip.style.display = mode === 'setup' ? '' : 'none';
   if (mode === 'setup') {
     title.textContent = 'Create an encryption key';
     desc.textContent = 'Set an encryption key to protect your saved accounts. You will be asked for it every time you open the app.';
     action.textContent = 'Set key';
-    if (skip) if (skip) skip.style.display = 'none';
   } else {
     title.textContent = 'Enter your encryption key';
     desc.textContent = 'Enter the key you set to unlock your saved accounts.';
     action.textContent = 'Unlock';
-    if (skip) skip.style.display = 'none';
   }
   openModal('m-enc');
   setTimeout(() => inp && inp.focus(), 60);
@@ -208,6 +209,9 @@ async function submitEnc() {
 async function skipEnc() {
   const skip = document.getElementById('enc-skip');
   if (skip) skip.disabled = true;
+  // Same guard as submitEnc: clicking both buttons would run continueInit twice.
+  const action = document.getElementById('enc-action');
+  if (action) action.disabled = true;
   try { await api.encSetKey(''); } catch {}
   closeModal('m-enc');
   await continueInit();
@@ -984,10 +988,9 @@ function paintTrimTimer() {
   const left = Math.max(0, Math.round((_autoTrimNext - Date.now()) / 1000));
   el.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
 }
-// The countdown ticks only while its element exists (it's not in the strip
-// right now), so no timer runs every second for nothing.
+// The countdown shows minutes and seconds, so it needs a repaint every second;
+// skipped while the window is hidden, when nobody can see it change.
 setInterval(() => { if (!document.hidden && document.getElementById('strip-trim-left')) paintTrimTimer(); }, 1000);
-// Trim button on the Accounts strip. A manual trim also restarts the auto-trim countdown.
 function toggleAutoRelaunch() {
   const el = document.getElementById('set-autorelaunch');
   const on = el.checked;
@@ -4697,11 +4700,9 @@ function genHistCopy(i) {
   if (!h) return;
   // A locked password copied out looks like a password and is not one, so the
   // paste fails somewhere else with no clue where. The name is still real.
-  if (ghLocked(h.password)) {
-    navigator.clipboard.writeText(h.username).then(() => toast('Copied the name only - that password was saved with a different key', ''));
-    return;
-  }
-  navigator.clipboard.writeText(h.username + ':' + h.password).then(() => toast('Copied ' + h.username, 'ok'));
+  const sealed = ghLocked(h.password);
+  const val = sealed || !h.password ? h.username : h.username + ':' + h.password;
+  navigator.clipboard.writeText(val).then(() => toast(sealed ? 'Copied the name only - that password was saved with a different key' : 'Copied ' + h.username, sealed ? '' : 'ok'));
 }
 
 // Marks an account as added, so the history shows it and it isn't added twice by accident.
