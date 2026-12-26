@@ -3165,9 +3165,10 @@ document.addEventListener('keydown', e => {
       const typing = ['in-target', 'in-nickname', 'in-description', 'in-follow', 'in-ramlimit']
         .some(f => document.activeElement === document.getElementById(f));
       if (!typing) closeModal('m-edit');
-    // The encryption gate is not dismissable (data-backdrop-close="false"):
-    // escaping it skipped continueInit and left an empty, dead window.
-    } else document.querySelectorAll('.overlay.open').forEach(m => { if (m.id !== 'm-enc') m.classList.remove('open'); });
+    // The encryption and data-folder gates are not dismissable
+    // (data-backdrop-close="false"): escaping one skipped the boot it is
+    // guarding and left an empty, dead window.
+    } else document.querySelectorAll('.overlay.open').forEach(m => { if (m.id !== 'm-enc' && m.id !== 'm-datadir') m.classList.remove('open'); });
   }
   // Same gate: no adding accounts before storage has been unlocked.
   if ((e.ctrlKey || e.metaKey) && e.key === 'n') { e.preventDefault(); if (!document.getElementById('m-enc').classList.contains('open')) openLogin(); }
