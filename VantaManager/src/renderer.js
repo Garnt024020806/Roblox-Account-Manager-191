@@ -214,20 +214,23 @@ async function skipEnc() {
 }
 
 function clearAppData() {
-  confirmAction('Delete ALL saved accounts, settings and this encryption key? A copy of the files is kept next to the data folder as multiroblox-backup-<date>, and this cannot be undone.', async () => {
+  confirmAction('Delete ALL saved accounts, settings and this encryption key? The app copies the files first, into a new folder right beside your data folder, named like that folder plus "-backup-" and the date and time (for example VantaData-backup-20261226-173428). If that copy cannot be made, nothing is deleted. Once you delete the backup folder too, nothing can bring the accounts back.', async () => {
     const btn = document.getElementById('enc-clear-data');
     if (btn) { btn.disabled = true; btn.textContent = 'Clearing...'; }
     let res;
     try { res = await api.clearAppData(); } catch (e) { res = { ok: false, error: e?.message || String(e) }; }
     if (res && res.ok) {
+      // Named before the reload clears the screen, because the copy folder is the
+      // one thing he will want to find afterwards and the page is about to go.
+      if (btn) btn.textContent = res.backup ? ('Copy kept: ' + res.backup.split(/[\\/]/).pop()) : 'Cleared';
       // Full reload, not just re-running init(): the Rust side's own
       // in-memory caches get reset by the backend, but this is the simplest
       // way to guarantee every bit of frontend state (accounts, settings,
       // caches) starts completely fresh against the now-empty storage too.
-      location.reload();
+      setTimeout(() => location.reload(), 2500);
     } else {
       if (btn) { btn.disabled = false; btn.textContent = 'Clear data'; }
-      _encErr(res && res.error ? 'Could not clear data: ' + res.error : 'Could not clear data. Please try again.');
+      _encErr(res && res.error ? res.error : 'Could not clear data. Please try again.');
     }
   });
 }
@@ -236,15 +239,29 @@ function clearAppData() {
 // the encryption key and the account list live inside it.
 let _ddAsked = false;
 
-function shouldAskDataDir(info) {
-  // A data folder beside the exe only counts as an already-made choice once it
-  // holds accounts: a stick loads silently, a folder that was never used asks.
-  return !(info.portable && !info.empty);
+function shouldAskDataDir(info, st) {
+  // A data folder beside the exe that already holds accounts is the portable
+  // case: the stick made the choice for us. Anywhere else, ask once per machine
+  // (or every start when he ticks the box) rather than on every launch.
+  if (info.portable) return false;
+  // The remembered folder is not there (unplugged stick, renamed folder), so the
+  // app is about to write somewhere he never picked. The popup is how he learns.
+  if (info.stale) return true;
+  return !!st.askDataDir || (!info.recorded && info.empty);
 }
 
-function showDataDirModal(info) {
+function showDataDirModal(info, st) {
   const cur = document.getElementById('dd-current');
   if (cur) cur.textContent = `Saving to: ${info.current}`;
+  const gone = document.getElementById('dd-stale');
+  if (gone) {
+    if (info.stale) {
+      gone.textContent = `The folder picked on this PC before (${info.stale}) is not plugged in or no longer exists, so this PC is using the folder above. Put it back and pick it again, or pick a new one.`;
+      gone.style.display = 'block';
+    } else {
+      gone.style.display = 'none';
+    }
+  }
   const box = document.getElementById('dd-drives');
   if (box) {
     box.innerHTML = '';
@@ -259,6 +276,8 @@ function showDataDirModal(info) {
       box.appendChild(b);
     }
   }
+  const ask = document.getElementById('dd-ask');
+  if (ask) ask.checked = !!st.askDataDir;
   const err = document.getElementById('dd-err');
   if (err) err.style.display = 'none';
   openModal('m-datadir');
@@ -269,15 +288,28 @@ async function dataDirGate() {
   let info = null;
   try { info = await api.dataInfo(); } catch { return false; }
   if (!info) return false;
-  if (!shouldAskDataDir(info)) return false;
+  // The shared `settings` object is only filled later, in continueInit(), so the
+  // askDataDir flag is read straight from the file here.
+  let st = {};
+  try { st = (await api.loadSettings()) || {}; } catch {}
+  if (!shouldAskDataDir(info, st)) return false;
   _ddAsked = true;
-  showDataDirModal(info);
+  showDataDirModal(info, st);
   return true;
+}
+
+// Awaited on purpose: choosing a folder restarts the app, and a settings write
+// still in flight when the process goes down would be lost.
+async function saveDataDirAsk() {
+  const ask = document.getElementById('dd-ask');
+  if (!ask) return;
+  try { await api.saveSettings({ askDataDir: !!ask.checked }); } catch {}
 }
 
 async function chooseDataDir(path) {
   const err = document.getElementById('dd-err');
   if (err) err.style.display = 'none';
+  await saveDataDirAsk();
   let r = null;
   try { r = await api.setDataDir(path); } catch (e) { r = { ok: false, error: String(e) }; }
   if (!r || !r.ok) {
@@ -289,7 +321,21 @@ async function chooseDataDir(path) {
   init();
 }
 
-function saveDataDirChoice() {
+// The startup popup only shows once per machine, so without this there is no way
+// back to it: a stick plugged in next week, or a folder he wants to move off.
+// Same modal, same buttons - it already knows how to save a choice.
+async function openDataDirPicker() {
+  let info = null;
+  try { info = await api.dataInfo(); } catch {}
+  if (!info || !info.current) { toast('Could not read the folders on this PC. Try again in a moment.', 'err'); return; }
+  let st = {};
+  try { st = (await api.loadSettings()) || {}; } catch {}
+  _ddAsked = true; // the boot gate must not fire a second one behind this
+  showDataDirModal(info, st);
+}
+
+async function saveDataDirChoice() {
+  await saveDataDirAsk();
   const typed = document.getElementById('dd-path');
   if (typed && typed.value.trim()) { chooseDataDir(typed.value.trim()); return; }
   closeModal('m-datadir');
@@ -318,11 +364,17 @@ async function init() {
 // Decrypt failure is itself proof a cookie is unusable; flag it instantly
 // (no network round-trip needed) instead of waiting on recheckAllCookies.
 function flagInvalidCookies(list) {
-  for (const a of list) {
-    if (a._cookieInvalid) {
-      _cookieStatus[a.id] = 'dead';
-      logEntry('warn', 'cookie', `Cookie could not be decrypted for ${a.username || a.id} (corrupted or wrong key)`, { accountId: a.id, username: a.username || null, userId: a.userId || null });
-    }
+  const bad = list.filter(a => a._cookieInvalid);
+  for (const a of bad) {
+    _cookieStatus[a.id] = 'dead';
+    logEntry('warn', 'cookie', `Cookie could not be decrypted for ${a.username || a.id} (corrupted or wrong key)`, { accountId: a.id, username: a.username || null, userId: a.userId || null });
+  }
+  // One whole-folder answer for the usual cause. The default key is tied to the
+  // Windows login that saved it, so a folder copied to another user or another
+  // PC reads as every single cookie being broken, and one warning per account
+  // never adds up to that in anyone's head.
+  if (bad.length > 1 && bad.length === list.length) {
+    logEntry('warn', 'cookie', `None of the ${bad.length} saved logins can be read here. This folder was saved by a different Windows login, probably another PC or another user account on this one, and the built-in key cannot be used from here. Open the folder from that login to get the accounts back. Before moving a folder again, set an encryption key in the app: that kind of key travels.`);
   }
 }
 
@@ -505,6 +557,20 @@ async function showAppVersion() {
   try { v = await api.getAppVersion(); } catch { return; }
   const verEl = document.getElementById('stat-app-ver');
   if (verEl && v) verEl.textContent = 'Version ' + v;
+  showDataDir();
+}
+
+// The folder the accounts live in is nowhere else on screen once the startup
+// popup is done, and "my accounts disappeared" is always a question about it.
+async function showDataDir() {
+  const el = document.getElementById('stat-data-dir');
+  if (!el) return;
+  let info = null;
+  try { info = await api.dataInfo(); } catch { return; }
+  if (!info || !info.current) return;
+  el.textContent = info.stale
+    ? info.current + ' (the folder picked before, ' + info.stale + ', is not plugged in)'
+    : info.current;
 }
 
 function applySettings() {
@@ -2428,6 +2494,10 @@ async function addManyCookies(cookies) {
     return;
   }
   render();
+  // Empty the box: if the pasted cookies stay in it, a second click on "Add
+  // Account" answers "nothing to add" instead of quietly doing nothing.
+  const box = document.getElementById('cookie-input');
+  if (box) box.value = '';
   logEntry('info', 'cookie', 'Imported ' + added + ' account' + (added === 1 ? '' : 's') + ' from pasted cookies');
   setStatus('login-status', 'ok', '<span class="material-icons-round">check_circle</span>Added ' + added +
     (failed.length ? ' · ' + failed.length + ' skipped (see Logs)' : ''));
@@ -3235,8 +3305,14 @@ document.addEventListener('keydown', e => {
     // guarding and left an empty, dead window.
     } else document.querySelectorAll('.overlay.open').forEach(m => { if (m.id !== 'm-enc' && m.id !== 'm-datadir') m.classList.remove('open'); });
   }
-  // Same gate: no adding accounts before storage has been unlocked.
-  if ((e.ctrlKey || e.metaKey) && e.key === 'n') { e.preventDefault(); if (!document.getElementById('m-enc').classList.contains('open')) openLogin(); }
+  // Same gate: no adding accounts before storage has been unlocked, and the
+  // folder picker is a gate too - an account added there goes into the folder
+  // the popup is about to move him out of.
+  if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
+    e.preventDefault();
+    const enc = document.getElementById('m-enc'), dd = document.getElementById('m-datadir');
+    if (!enc.classList.contains('open') && !dd.classList.contains('open')) openLogin();
+  }
   // "/" focuses the account search (when not already typing in a field).
   if (e.key === '/' && document.getElementById('page-accounts')?.classList.contains('active')
       && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) {
@@ -4521,16 +4597,24 @@ let _ghRendered = 0;
 let _ghQuery = '';
 let _ghView = []; // indices into _genHistory that match the search
 
+// An entry sealed with a key this session cannot open comes back as the stored
+// text rather than a blank, so saving the list cannot erase the password. The
+// rows say what it is instead of printing that text as if it were a password.
+function ghLocked(v) { return /^(gs|gcm|cbc|safe2):/.test(String(v || '')); }
+
 function ghRow(i, isNew) {
   const h = _genHistory[i];
   const row = document.createElement('div');
   row.className = 'gen-hist-item' + (isNew ? ' gh-new' : '');
   row.dataset.idx = i;
   const when = genAgo(h.at);
+  const pass = ghLocked(h.password)
+    ? '<span class="gh-added">Saved with another key</span>'
+    : '<button class="gh-pass" data-act="peek" data-shown="0" title="Click to show the password">' + '•'.repeat(Math.min(12, Math.max(8, String(h.password || '').length))) + '</button>';
   row.innerHTML =
     '<span class="gh-mono" style="--h:' + genHue(h.username) + '">' + esc(genInitial(h.username)) + '</span>' +
     '<div class="gh-main"><div class="gh-user">' + esc(h.username) + '</div>' +
-      '<div class="gh-sub"><button class="gh-pass" data-act="peek" data-shown="0" title="Click to show the password">' + '•'.repeat(Math.min(12, Math.max(8, String(h.password || '').length))) + '</button>' +
+      '<div class="gh-sub">' + pass +
       (when ? '<span>· ' + esc(when) + '</span>' : '') +
       (h.added ? '<span class="gh-added">Added</span>' : '') + '</div></div>' +
     '<div class="gh-actions">' +
@@ -4641,6 +4725,9 @@ async function _genImportAccount(g) {
 async function genHistAdd(i, btn) {
   const h = _genHistory[i];
   if (!h) return;
+  // Trying to sign in with unreadable text only wastes a Roblox login attempt and
+  // says "Login failed", which points at the wrong thing.
+  if (ghLocked(h.password)) { toast('That password was saved with a different key, so it cannot be used. Open the folder from the PC or login that saved it.', 'err'); return; }
   if (btn) btn.disabled = true;
   try {
     const a = await _genImportAccount(h);

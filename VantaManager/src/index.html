@@ -485,6 +485,7 @@ window.DEFAULT_THEME = 'dark';
           <div class="sc">
             <div class="sr"><div class="sr-left"><div class="sr-label">Vanta Manager</div><div class="sr-desc" id="stat-app-ver">Version -</div></div></div>
             <div class="sr"><div class="sr-left"><div class="sr-label">Accounts saved</div></div><span class="badge" id="stat-count">0</span></div>
+            <div class="sr"><div class="sr-left"><div class="sr-label">Accounts folder</div><div class="sr-desc" id="stat-data-dir" style="word-break:break-all">-</div></div><button class="btn btn-ghost" style="height:30px;padding:0 10px;font-size:var(--fs-sm)" onclick="openDataDirPicker()">Change</button></div>
           </div>
         </div>
         <div class="sw st" id="stab-panel-performance" style="display:none">
@@ -950,8 +951,13 @@ window.DEFAULT_THEME = 'dark';
   <div class="modal" style="width:430px">
     <div class="modal-title" style="font-size:var(--fs-lg);margin-bottom:6px">Where should accounts be saved?</div>
     <div class="modal-sub" id="dd-current" style="font-size:var(--fs-md);margin-bottom:0"></div>
+    <div id="dd-stale" style="display:none;color:var(--red);font-size:var(--fs-sm);margin-top:8px"></div>
     <div id="dd-drives" style="display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 0"></div>
     <input type="text" class="sr-input" id="dd-path" placeholder="or paste a folder path, e.g. D:\VantaData" style="width:100%;margin-top:10px" autocomplete="off" spellcheck="false" onkeydown="if(event.key==='Enter')saveDataDirChoice()"/>
+    <div style="display:flex;align-items:center;gap:6px;margin-top:10px">
+      <input type="checkbox" id="dd-ask" style="width:auto"/>
+      <label for="dd-ask" style="font-size:var(--fs-sm)">Ask which folder every start</label>
+    </div>
     <div id="dd-err" style="display:none;color:var(--red);font-size:var(--fs-sm);margin-top:6px"></div>
     <div class="modal-sub" style="font-size:var(--fs-sm);margin-top:10px">A stick used on more than one PC needs an encryption key - the default key only works for this Windows user.</div>
     <div class="modal-actions" style="margin-top:14px">
