@@ -89,9 +89,12 @@ there — what is missing is applying it while leaving the clients closed.
 - `toggleSel(id, shift)` — plain click toggles one; shift-click selects the range between the last
   toggled id and this one **in the current `visibleAccounts()` order**, not in raw array order.
 - `selectVisible()` / `clearSel()` — the former adds every id in view, the latter empties the set.
-- `cardMarkup()` gains a checkbox bound to `_sel.has(a.id)` and an `is-selected` class on the card, and
-  the card gets a click-to-toggle affordance on the checkbox only; the existing Start/Edit/Delete
-  buttons, the drag handle and the context menu keep their behaviour untouched.
+- `cardMarkup()` gains a checkbox in the action row, and `render()` calls `paintSel()` after it has built
+  the cards. Selection is kept **out** of the fingerprint string on purpose: folding it in would make every
+  selected card look changed on the next render and get replaced, which steals focus from a half-typed
+  username box. `paintSel()` patches the class and the checkbox on the nodes that are already there.
+  The card gets no other behaviour change; the existing Start/Edit/Delete buttons, the drag handle and
+  the context menu keep working as they do now.
 - Esc clears the selection when the event target is not an `input`, `textarea` or `select`.
 - The bar counts selected ∩ visible. When selected ids are hidden by the filter, the bar says how many,
   and bulk actions touch only what is counted.
@@ -101,11 +104,20 @@ there — what is missing is applying it while leaving the clients closed.
 A strip directly above `#grid`, `display:none` while the count is zero:
 
 ```
-[✓ 12 selected]   game id or link [____________]  [Set on 12]   [Export cookies]   [Start]   [✕]
+[✓ 12 selected]  [2 more hidden by your search or filter]  game id or link [__________]  [Set game]  [Export cookies]  [Select all]  [✕]
 ```
 
-Built from the classes already in the stylesheet (`btn`, the toolbar row styles) so the four themes keep
-working without new colour tokens.
+Built from the classes already in the stylesheet (`btn`, `btn-ghost`, `btn-out`) so the four themes
+keep working without new colour tokens. Bulk **Start** is deliberately not here: launching a batch is a
+group's job, and `launchPackage` already does it with per-account server planning.
+
+### 2b. Where the checkbox lives
+
+In `.card-row`, ahead of the Start button, not in a card corner. A running card spends its top-left
+corner on the Running pill (`.card.is-live .card-av::after`), and the drag handle owns the top-right,
+so every overlay position collides with something already there. `initDrag` excludes
+`button, input` from starting a drag; it also had to exclude `label.card-sel`, because most of the box
+is the label's padding and a click near its edge would otherwise have begun a drag instead.
 
 ### 3. Bulk set target
 
@@ -124,10 +136,14 @@ Edit modal uses, then writes it per account with `api.updateAccount(id, { gameTa
 - File name `cookies-YYYYMMDD-HHMMSS.txt` inside `paths::app_data_dir()`, never overwritten — repeated
   exports are separate files the user can delete on their own schedule.
 - Two formats, chosen in the confirm step:
-  - `lines` (default): `username|_|WARNING:-DO-NOT-SHARE-THIS...` per account, one per line — what he
-    pastes back into this app's own cookie box, since `pastedCookies()` splits on newlines.
-  - `netscape`: a `# Netscape HTTP Cookie File` header plus one row per account for `.roblox.com` /
-    `.ROBLOSECURITY`, for tools that import that shape.
+  - `cookies` (default): the cookie alone, one per line, nothing else in the file — so it pastes straight
+    back into this app's own Add account box (`pastedCookies()` splits on newlines and `normalizeCookie()`
+    strips the `.ROBLOSECURITY=` prefix). A `username|cookie` line was the first thought and is wrong:
+    the prefix would travel into the cookie and every re-added account would fail validation.
+  - `netscape`: a `# Netscape HTTP Cookie File` header plus one session row per account for `.roblox.com`
+    / `.ROBLOSECURITY`, for tools that import that shape.
+- The usernames are not lost: the reply carries the exported names and the result panel lists them, so a
+  cookie-per-line file still has a record of which accounts went into it.
 - Returns `{ ok, path, exported, skipped: [{ username, reason }] }`. The UI shows the path in a
   dismissable panel with a "Copy cookie" escape hatch and a line saying the file is plain text and
   deleting it is the user's job.

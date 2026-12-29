@@ -91,6 +91,8 @@ The finished exe lands in `dist\VantaManager.exe`. Run the tests with `cargo tes
 - Launch as many accounts side by side as you want
 - Sign in through a Roblox login window, or paste a cookie
 - Set a game ID, invite link or private server link per account so it launches straight there
+- Tick several accounts (Shift+click for a range, Ctrl+A for everything in view) to set that game ID or link on all of them at once, without launching anything
+- Or export the ticked accounts' saved cookies to one file in the data folder, as a cookie per line or as `cookies.txt`. The file is plain text and stays on disk, so delete it when you are done
 - Nicknames, a MAIN tag, search, filtering, and a Cards or Compact view
 - Right-click a running account to kill it, go headless, trim its memory, set its priority, or copy its IDs
 - Relaunch an account into the same game when it disconnects
