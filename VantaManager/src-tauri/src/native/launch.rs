@@ -11,7 +11,20 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-const LAUNCH_STAGGER_MS: i64 = 800;
+// How long to leave between one client starting and the next one being
+// allowed to start, in seconds, from Settings > Multi-instance. Launches are
+// serialised on launch_lock, so with 5 accounts and a 15s gap the last client
+// begins about a minute after the first; that is the point, so a card and the
+// CPU are not asked to load five games in the same second.
+const DEFAULT_LAUNCH_STAGGER_SEC: f64 = 15.0;
+
+fn launch_stagger_ms() -> i64 {
+    crate::settings::get_f64("launchStaggerSec")
+        .filter(|v| v.is_finite())
+        .map_or((DEFAULT_LAUNCH_STAGGER_SEC * 1000.0) as i64, |v| {
+            (v.clamp(0.0, 300.0) * 1000.0) as i64
+        })
+}
 
 // ---- cancellation ----
 // A launch can legitimately take ~30s: staggering, CSRF, ticket retries with
@@ -481,15 +494,27 @@ async fn do_launch(
         return cancelled_result();
     }
 
+    let stagger = launch_stagger_ms();
     let last = *state.last_launch_ts.lock().unwrap();
     let since_last = now_ms() - last;
     // A negative gap means the wall clock moved backwards; waiting it out
     // would hold launch_lock (and every queued launch) for that long.
-    if last > 0 && (0..LAUNCH_STAGGER_MS).contains(&since_last) {
-        tokio::time::sleep(Duration::from_millis(
-            (LAUNCH_STAGGER_MS - since_last) as u64,
-        ))
-        .await;
+    if last > 0 && (0..stagger).contains(&since_last) {
+        let wait = stagger - since_last;
+        // Without this a 15s gap looks exactly like a launch that hung.
+        if wait >= 2000 {
+            emit_log(
+                app,
+                "info",
+                "launch",
+                &format!(
+                    "Waiting {}s for the previous client to load before starting this one",
+                    (wait as f64 / 1000.0).round() as i64
+                ),
+                Some(json!({ "accountId": account_id })),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
     }
     if cancelled() {
         return cancelled_result();

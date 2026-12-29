@@ -112,6 +112,7 @@ window.DEFAULT_THEME = 'dark';
           <input type="text" id="bulk-target" class="bulk-input" placeholder="Game ID or server link" aria-label="Game target for the selected accounts" spellcheck="false" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();bulkSetTarget();}"/>
           <button class="btn btn-ghost bulk-btn" id="bulk-apply" onclick="bulkSetTarget()">Set game</button>
           <span class="bulk-sep" aria-hidden="true"></span>
+          <button class="btn btn-out bulk-btn" onclick="askBulkPerf()"><span class="material-icons-round bulk-ico">tune</span>Set performance</button>
           <button class="btn btn-out bulk-btn" onclick="askExportCookies()"><span class="material-icons-round bulk-ico">download</span>Export cookies</button>
           <button class="btn btn-ghost bulk-btn bulk-push" onclick="selectVisible()">Select all</button>
           <button class="bulk-x" onclick="clearSel()" aria-label="Clear selection" title="Clear selection (Esc)"><span class="material-icons-round">close</span></button>
@@ -455,6 +456,18 @@ window.DEFAULT_THEME = 'dark';
               <div class="sr-left"><div class="sr-label">Multiple Roblox instances</div>
                 <div class="sr-more"><div>Holds Roblox's single-client lock so several clients can run at once. Turning this off releases it, and Roblox goes back to allowing one client.</div></div></div>
               <label class="toggle"><input type="checkbox" id="set-multiinstance" checked onchange="toggleMultiInstance()"/><span class="toggle-trk"></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left"><div class="sr-label">Delay between clients</div><div class="sr-desc">Waits this long after one client starts before the next begins.</div>
+                <div class="sr-more"><div>Start All asks for every account at once, and the clients then start one after another with this much space between them. It is there so your graphics card and CPU are not asked to load five games in the same second, which is what makes screens freeze and clients drop during a batch. Launching one account yourself never waits, because nothing started just before it. Off means as fast as the queue allows.</div></div></div>
+              <div class="gv-seg mini" id="seg-stagger">
+                <button type="button" data-v="0" onclick="perfSeg('launchStaggerSec',0)">Off</button>
+                <button type="button" data-v="3" onclick="perfSeg('launchStaggerSec',3)">3s</button>
+                <button type="button" data-v="5" onclick="perfSeg('launchStaggerSec',5)">5s</button>
+                <button type="button" data-v="10" onclick="perfSeg('launchStaggerSec',10)">10s</button>
+                <button type="button" data-v="15" onclick="perfSeg('launchStaggerSec',15)">15s</button>
+                <button type="button" data-v="30" onclick="perfSeg('launchStaggerSec',30)">30s</button>
+              </div>
             </div>
             <div class="sr">
               <div class="sr-left"><div class="sr-label">Protect each client's sign-in</div><div class="sr-desc">Stops clients swapping sign-ins (error 773).</div>
@@ -966,6 +979,40 @@ window.DEFAULT_THEME = 'dark';
         <button class="btn btn-ghost" onclick="copyExportPath()">Copy path</button>
         <button class="btn btn-primary" onclick="closeModal('m-export')">Done</button>
       </div>
+    </div>
+  </div>
+</div>
+<!-- bulk performance -->
+<div class="overlay" id="m-bulkperf" data-backdrop-close="true">
+  <div class="modal" onclick="event.stopPropagation()" style="width:440px">
+    <div class="modal-title">Set performance</div>
+    <div class="modal-sub" id="bp-sub"></div>
+    <div class="field">
+      <label for="bp-fps">FPS cap</label>
+      <select id="bp-fps" class="field-select"></select>
+    </div>
+    <div class="field">
+      <label for="bp-gfx">Graphics quality</label>
+      <select id="bp-gfx" class="field-select"></select>
+    </div>
+    <div class="field">
+      <label for="bp-window">Window after it starts</label>
+      <select id="bp-window" class="field-select"></select>
+    </div>
+    <div class="field">
+      <label for="bp-adv">Advanced graphics</label>
+      <select id="bp-adv" class="field-select"></select>
+    </div>
+    <div class="field">
+      <label for="bp-ram">RAM limit (MB)</label>
+      <input type="number" id="bp-ram" min="0" max="65536" step="256" placeholder="Leave as is"/>
+      <div class="field-hint">Empty leaves it alone. 0 sends them back to the limit from Settings. Minimum 512.</div>
+    </div>
+    <div class="field-hint">FPS, graphics and window are written into Roblox's files when a client starts, so they take effect on the next launch. The RAM limit also reaches instances that are already running.</div>
+    <div class="mst hidden" id="bp-status"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" onclick="closeModal('m-bulkperf')">Cancel</button>
+      <button class="btn btn-primary" id="bp-go" onclick="applyBulkPerf()">Apply</button>
     </div>
   </div>
 </div>

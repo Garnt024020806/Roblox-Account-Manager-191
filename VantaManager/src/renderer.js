@@ -4,10 +4,10 @@ const _launchedIds = new Set();
 
 // Settings > Performance: read by applySettings, which runs during start-up, so these
 // have to exist before the rest of the file does.
-const PERF_DEFAULTS = { adaptiveLimits: false, bgCpuLimit: 25, bgEfficiency: true, bgTrimMin: 0, fairCpuCap: false, spreadCores: false, throttleHighMem: false, throttleMemMb: 4096, throttleCpu: 5, restartHighMem: false, restartMemMb: 6144 };
+const PERF_DEFAULTS = { adaptiveLimits: false, bgCpuLimit: 25, bgEfficiency: true, bgTrimMin: 0, fairCpuCap: false, spreadCores: false, throttleHighMem: false, throttleMemMb: 4096, throttleCpu: 5, restartHighMem: false, restartMemMb: 6144, launchStaggerSec: 15 };
 const PERF_NAMES = { adaptiveLimits: 'Adaptive limits', bgEfficiency: 'Efficiency mode', fairCpuCap: 'Fair CPU cap', spreadCores: 'Spreading clients over cores', throttleHighMem: 'Throttle on high memory', restartHighMem: 'Restart on high memory' };
 let _mixDirty = false; // the Mixer has changes that Apply and save hasn't written yet
-const PERF_SEGS = { bgCpuLimit: 'seg-bgcpu', bgTrimMin: 'seg-bgtrim', throttleCpu: 'seg-thrcpu' };
+const PERF_SEGS = { bgCpuLimit: 'seg-bgcpu', bgTrimMin: 'seg-bgtrim', throttleCpu: 'seg-thrcpu', launchStaggerSec: 'seg-stagger' };
 
 // ── Logs ─────────────────────────────────────────────────────────────────────
 const _logs = [];
@@ -1834,7 +1834,99 @@ async function bulkSetTarget() {
   render();
 }
 
+// ── Bulk performance ────────────────────────────────────────────────────────
+// The same fields Edit account → Performance writes (see editPerfFill), through
+// the same accounts_update call. Every control opens on "leave as is", and that
+// one value is never sent, so a half-filled form changes only what was picked.
+// "keep" is a sentinel rather than "": for these fields an empty value is a
+// real setting (use the Mixer / the global limit).
+const BP_KEEP = 'keep';
+function bpFill(id, opts) {
+  const el = document.getElementById(id);
+  if (el) el.innerHTML = opts.map(o => `<option value="${esc(o[0])}">${esc(o[1])}</option>`).join('');
+}
+function askBulkPerf() {
+  const list = selVisible();
+  if (!list.length) { toast('Select some accounts first', 'err'); return; }
+  bpFill('bp-fps', [[BP_KEEP, 'Leave as is'], ['', 'Same as the Mixer']]
+    .concat(EDIT_FPS_CHOICES.map(v => [String(v), v === 9999 ? 'Unlimited' : v + ' FPS'])));
+  bpFill('bp-gfx', [[BP_KEEP, 'Leave as is'], ['', 'Same as the Mixer']]
+    .concat(Array.from({ length: 21 }, (_, i) => i + 1)
+      .map(v => [String(v), v + (v === 1 ? ' (lowest)' : v === 21 ? ' (highest)' : '')])));
+  bpFill('bp-window', [[BP_KEEP, 'Leave as is'], ['', 'Default'], ['normal', 'Normal'],
+    ['small', 'Small'], ['minimized', 'Minimized'], ['hidden', 'Headless']]);
+  bpFill('bp-adv', [[BP_KEEP, 'Leave as is'], ['', 'Same as Settings'], ['default', 'Roblox default']]);
+  ['bp-fps', 'bp-gfx', 'bp-window', 'bp-adv'].forEach(id => { const el = document.getElementById(id); if (el) el.value = BP_KEEP; });
+  const ram = document.getElementById('bp-ram');
+  if (ram) ram.value = '';
+  const sub = document.getElementById('bp-sub');
+  if (sub) sub.textContent = `Sets these on ${list.length} selected account${list.length === 1 ? '' : 's'}. Anything left on "Leave as is" stays exactly as it is.`;
+  document.getElementById('bp-status').classList.add('hidden');
+  openModal('m-bulkperf');
+}
+function bulkPerfPatch() {
+  const patch = {};
+  const fps = document.getElementById('bp-fps').value;
+  if (fps !== BP_KEEP) patch.launchFps = parseInt(fps, 10) > 0 ? parseInt(fps, 10) : 0;
+  const gfx = document.getElementById('bp-gfx').value;
+  if (gfx !== BP_KEEP) { const g = parseInt(gfx, 10); patch.launchGfx = g >= 1 && g <= 21 ? g : 0; }
+  const win = document.getElementById('bp-window').value;
+  if (win !== BP_KEEP) patch.launchWindow = win;
+  const adv = document.getElementById('bp-adv').value;
+  if (adv !== BP_KEEP) patch.launchAdvGfx = adv;
+  return patch;
+}
+async function applyBulkPerf() {
+  const list = selVisible();
+  if (!list.length) { closeModal('m-bulkperf'); toast('Select some accounts first', 'err'); return; }
+  const patch = bulkPerfPatch();
+  const ramRaw = document.getElementById('bp-ram').value.trim();
+  let ram = null;
+  if (ramRaw !== '') {
+    ram = parseInt(ramRaw, 10);
+    if (!Number.isFinite(ram) || ram < 0) { toast('RAM limit must be a number of MB (or empty)', 'err'); return; }
+    if (ram > 0 && ram < 512) ram = 512;
+  }
+  const fields = Object.keys(patch);
+  if (!fields.length && ram === null) { toast('Nothing chosen to change', 'err'); return; }
+  const btn = document.getElementById('bp-go');
+  if (btn) { btn.disabled = true; btn.textContent = 'Applying…'; }
+  const status = document.getElementById('bp-status');
+  setStatus('bp-status', 'load', `Working on ${list.length} account(s)…`);
+  status.classList.remove('hidden');
+  let done = 0, failed = 0, ramFailed = 0;
+  await _runWithConcurrency(list, 4, async (a) => {
+    try {
+      if (fields.length) {
+        await api.updateAccount(a.id, patch);
+        Object.assign(a, patch);
+      }
+      done++;
+    } catch { failed++; }
+    if (ram === null) return;
+    // Its own command, so an instance that is already running gets the new cap
+    // now instead of on its next launch (same as saveEdit).
+    let r = null;
+    try { r = await api.setAccountRamLimit(a.id, ram); } catch (e) { r = { ok: false, error: e?.message || String(e) }; }
+    if (r && (r.ok || r.saved)) a.ramLimitMb = ram; else ramFailed++;
+  });
+  if (btn) { btn.disabled = false; btn.textContent = 'Apply'; }
+  const bits = [];
+  if (patch.launchFps !== undefined) bits.push(patch.launchFps ? `FPS ${patch.launchFps}` : 'FPS back to the Mixer');
+  if (patch.launchGfx !== undefined) bits.push(patch.launchGfx ? `graphics ${patch.launchGfx}/21` : 'graphics back to the Mixer');
+  if (patch.launchWindow !== undefined) bits.push('window ' + (patch.launchWindow || 'default'));
+  if (patch.launchAdvGfx !== undefined) bits.push('advanced graphics ' + (patch.launchAdvGfx || 'same as Settings'));
+  if (ram !== null) bits.push(ram ? `RAM ${formatMb(ram)}` : 'RAM back to the global limit');
+  const tails = (failed ? `, ${failed} failed` : '') + (ramFailed ? `, RAM not applied on ${ramFailed}` : '');
+  logEntry(failed || ramFailed ? 'warn' : 'ok', 'launch',
+    `${bits.join(', ')} on ${done} account(s)` + tails, null);
+  toast(`Set on ${done} account(s)` + (failed ? `, ${failed} failed` : ''), failed ? 'err' : 'ok');
+  render();
+  closeModal('m-bulkperf');
+}
+
 let _xpPath = '';
+
 async function askExportCookies() {
   const list = selVisible();
   if (!list.length) { toast('Select some accounts first', 'err'); return; }
