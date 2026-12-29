@@ -235,6 +235,39 @@ button:focus-visible,.nav-item:focus-visible,.tab-btn:focus-visible{outline:none
 .card.dragging{opacity:.35}
 .drag-handle{position:absolute;top:6px;right:6px;color:var(--t3);opacity:0;transition:opacity var(--dur) var(--smooth);cursor:grab;font-size:14px;line-height:1}
 .card:hover .drag-handle{opacity:.5}
+/* The select box lives in the card's action row, not a corner overlay: a
+   running card already spends its top-left corner on the Running pill. */
+.card-sel{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:30px;height:40px;border:1px solid var(--bd2);border-radius:var(--rp);background:var(--s2);cursor:pointer;transition:border-color var(--dur) var(--smooth),background var(--dur) var(--smooth)}
+.card-sel:hover{border-color:var(--ac2)}
+.card-sel input{width:14px;height:14px;margin:0;accent-color:var(--ac);cursor:pointer}
+.card.is-selected{border-color:var(--ac2);background:var(--s2)}
+.card.is-selected .card-sel{background:var(--ac3);border-color:var(--ac2)}
+.grid.list-view .card-sel{height:38px}
+/* Bulk strip: only on screen while something is selected, so the grid keeps the
+   whole page when nobody is using it. */
+.bulk-bar{flex-shrink:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 28px 12px;padding:9px 12px;background:var(--s1);border:1px solid var(--bd);border-radius:var(--rp)}
+.bulk-count{font-size:var(--fs-sm);font-weight:600;color:var(--t1);white-space:nowrap}
+.bulk-note{font-size:var(--fs-xs);color:var(--t3)}
+.bulk-sep{width:1px;height:22px;background:var(--bd2);flex-shrink:0}
+.bulk-input{height:34px;min-width:190px;background:var(--s2);border:1px solid var(--bd);border-radius:var(--r2);padding:0 11px;color:var(--t1);font-family:'Inter',sans-serif;font-size:var(--fs-sm);outline:none}
+.bulk-input:focus{border-color:var(--ac2)}
+.bulk-btn{height:34px;padding:0 13px;font-size:var(--fs-sm)}
+.bulk-ico{font-size:15px}
+.bulk-push{margin-left:auto}
+.bulk-x{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:none;border-radius:50%;background:transparent;color:var(--t3);cursor:pointer;flex-shrink:0}
+.bulk-x:hover{background:var(--s3);color:var(--t1)}
+.bulk-x .material-icons-round{font-size:17px}
+.xp-opts{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.xp-opt{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--bd);border-radius:var(--r2);background:var(--s1);cursor:pointer}
+.xp-opt input{margin:2px 0 0;accent-color:var(--ac);flex-shrink:0}
+.xp-opt b{display:block;font-size:var(--fs-sm);font-weight:600;color:var(--t1);margin-bottom:3px}
+.xp-opt i{display:block;font-style:normal;font-size:var(--fs-xs);color:var(--t3);line-height:1.45}
+.xp-path{font-size:var(--fs-xs);color:var(--t2);background:var(--s1);border:1px solid var(--bd);border-radius:var(--r2);padding:9px 11px;margin-bottom:12px;line-height:1.6;word-break:break-all}
+.xp-path code{font-family:'JetBrains Mono',monospace;color:var(--t1)}
+.xp-warn{display:flex;gap:9px;font-size:var(--fs-xs);color:var(--red);background:var(--rd);border-radius:var(--r2);padding:10px 11px;line-height:1.5;margin-bottom:12px}
+.xp-warn .material-icons-round{font-size:16px;flex-shrink:0}
+.xp-skips{font-size:var(--fs-xs);color:var(--t3);line-height:1.6;margin-bottom:4px}
+.xp-skips b{color:var(--t2);font-weight:600}
 .card-add{background:color-mix(in srgb,var(--ac) 5%,transparent);border:1.5px dashed var(--bd2);border-radius:var(--r);padding:18px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:9px;cursor:pointer;transition:border-color 200ms var(--smooth),background 200ms var(--smooth),transform 260ms var(--smooth);min-height:190px}
 .card-add:hover{border-color:var(--ac);background:color-mix(in srgb,var(--ac) 10%,transparent)}
 .card-add:active{border-color:var(--ac);background:color-mix(in srgb,var(--ac) 14%,transparent)}

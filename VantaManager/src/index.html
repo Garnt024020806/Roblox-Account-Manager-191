@@ -105,6 +105,17 @@ window.DEFAULT_THEME = 'dark';
             </button>
           </div>
         </div>
+        <div class="bulk-bar" id="bulk-bar" style="display:none">
+          <span class="bulk-count" id="bulk-count">0 selected</span>
+          <span class="bulk-note" id="bulk-note"></span>
+          <span class="bulk-sep" aria-hidden="true"></span>
+          <input type="text" id="bulk-target" class="bulk-input" placeholder="Game ID or server link" aria-label="Game target for the selected accounts" spellcheck="false" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();bulkSetTarget();}"/>
+          <button class="btn btn-ghost bulk-btn" id="bulk-apply" onclick="bulkSetTarget()">Set game</button>
+          <span class="bulk-sep" aria-hidden="true"></span>
+          <button class="btn btn-out bulk-btn" onclick="askExportCookies()"><span class="material-icons-round bulk-ico">download</span>Export cookies</button>
+          <button class="btn btn-ghost bulk-btn bulk-push" onclick="selectVisible()">Select all</button>
+          <button class="bulk-x" onclick="clearSel()" aria-label="Clear selection" title="Clear selection (Esc)"><span class="material-icons-round">close</span></button>
+        </div>
         <div class="grid-wrap">
           <div class="grid" id="grid"></div>
           <div class="empty welcome" id="empty" style="display:none">
@@ -926,6 +937,35 @@ window.DEFAULT_THEME = 'dark';
     <div class="modal-actions">
       <button class="btn btn-ghost" onclick="closeModal('m-confirm-delete')">Cancel</button>
       <button class="btn btn-danger" id="m-confirm-delete-btn">Delete</button>
+    </div>
+  </div>
+</div>
+<!-- bulk cookie export -->
+<div class="overlay" id="m-export" data-backdrop-close="true">
+  <div class="modal" onclick="event.stopPropagation()" style="width:440px">
+    <div class="modal-title">Export cookies</div>
+    <div id="xp-ask">
+      <div class="modal-sub" id="xp-sub"></div>
+      <div class="xp-opts">
+        <label class="xp-opt"><input type="radio" name="xp-format" value="cookies" checked/><span><b>Cookie per line</b><i>Nothing else in the file, so it pastes straight back into Add account.</i></span></label>
+        <label class="xp-opt"><input type="radio" name="xp-format" value="netscape"/><span><b>cookies.txt</b><i>Netscape rows for .roblox.com, for tools that import that shape.</i></span></label>
+      </div>
+      <div class="xp-path">Saves as <code>cookies-&lt;time&gt;.txt</code> in<br/><code id="xp-dir">…</code></div>
+      <div class="xp-warn"><span class="material-icons-round">warning_amber</span><span>Plain text. Anything running as your Windows user can read it, and it stays on disk after the app closes - deleting it is on you.</span></div>
+      <div class="mst hidden" id="xp-status"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="closeModal('m-export')">Cancel</button>
+        <button class="btn btn-danger" id="xp-go" onclick="runExportCookies()">Export</button>
+      </div>
+    </div>
+    <div id="xp-done" style="display:none">
+      <div class="modal-sub" id="xp-done-sub"></div>
+      <div class="xp-path"><code id="xp-done-path"></code></div>
+      <div class="xp-skips" id="xp-skips"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" onclick="copyExportPath()">Copy path</button>
+        <button class="btn btn-primary" onclick="closeModal('m-export')">Done</button>
+      </div>
     </div>
   </div>
 </div>

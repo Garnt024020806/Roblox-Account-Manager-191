@@ -1757,9 +1757,134 @@ function refreshPkgAvatarStatus() {
 }
 
 let _gridAnimate = true; // first paint, and when the view or filter changes
+// ── multi-select ──
+// Module state, not DOM state: render() rebuilds cards from their own markup as
+// a change fingerprint, so a selection kept on the elements would be wiped by
+// the next Start/Stop or cookie-health tick.
+const _sel = new Set();
+let _selAnchor = null;
+function selVisible() { return visibleAccounts().filter(a => _sel.has(a.id)); }
+function toggleSel(id, shift) {
+  const view = visibleAccounts();
+  const at = i => view.findIndex(a => a.id === i);
+  const [i, j] = [at(_selAnchor), at(id)];
+  if (shift && _selAnchor && i > -1 && j > -1) {
+    for (const a of view.slice(Math.min(i, j), Math.max(i, j) + 1)) _sel.add(a.id);
+  } else if (_sel.has(id)) {
+    _sel.delete(id);
+    if (_selAnchor === id) _selAnchor = null;
+  } else _sel.add(id);
+  if (_sel.has(id)) _selAnchor = id;
+  paintSel();
+}
+function selectVisible() { visibleAccounts().forEach(a => _sel.add(a.id)); paintSel(); }
+function clearSel() { _sel.clear(); _selAnchor = null; paintSel(); }
+// Patches the cards already on screen rather than calling render(), which would
+// replace every card whose selection changed and drop focus out of a half-typed
+// username box.
+function paintSel() {
+  document.querySelectorAll('#grid .card[data-id]').forEach(c => {
+    const on = _sel.has(c.dataset.id);
+    c.classList.toggle('is-selected', on);
+    const box = c.querySelector('.card-sel-box');
+    if (box) box.checked = on;
+  });
+  paintBulkBar();
+}
+function paintBulkBar() {
+  const bar = document.getElementById('bulk-bar');
+  if (!bar) return;
+  const live = new Set(accounts.map(a => a.id));
+  // Deleting an account from its card, or from a group, must not leave it
+  // counted in the strip.
+  _sel.forEach(id => { if (!live.has(id)) _sel.delete(id); });
+  const shown = selVisible().length, hidden = _sel.size - shown;
+  bar.style.display = _sel.size ? 'flex' : 'none';
+  const cnt = document.getElementById('bulk-count');
+  if (cnt) cnt.textContent = shown + ' selected';
+  const note = document.getElementById('bulk-note');
+  // Bulk actions only touch what is counted, so say where the rest went rather
+  // than quietly editing cards the user cannot see.
+  if (note) note.textContent = hidden ? hidden + ' more hidden by your search or filter' : '';
+  if (cnt) cnt.title = hidden ? 'Actions apply to these ' + shown + ' only' : '';
+}
+
+// Writes the one value and stops. Launching a batch is what a group does, and a
+// group's Start All already stamps gameTarget as it goes (see launchPackage).
+async function bulkSetTarget() {
+  const list = selVisible();
+  if (!list.length) { toast('Select some accounts first', 'err'); return; }
+  const target = (document.getElementById('bulk-target')?.value || '').trim();
+  const btn = document.getElementById('bulk-apply');
+  if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+  let done = 0, failed = 0;
+  await _runWithConcurrency(list, 4, async (a) => {
+    try {
+      await api.updateAccount(a.id, { gameTarget: target });
+      a.gameTarget = target;
+      delete _gameNameCache[a.id];
+      done++;
+    } catch { failed++; }
+  });
+  if (btn) { btn.disabled = false; btn.textContent = 'Set game'; }
+  logEntry(failed ? 'warn' : 'ok', 'launch',
+    `${target ? 'Set game target to ' + target : 'Cleared the game target'} on ${done} account(s)` + (failed ? `, ${failed} failed` : ''), null);
+  const tail = failed ? ` (${failed} failed)` : '';
+  toast(target ? `Game set on ${done}${tail}` : `Game cleared on ${done}${tail}`, failed ? 'err' : 'ok');
+  render();
+}
+
+let _xpPath = '';
+async function askExportCookies() {
+  const list = selVisible();
+  if (!list.length) { toast('Select some accounts first', 'err'); return; }
+  let info = null;
+  try { info = await api.dataInfo(); } catch {}
+  const dir = document.getElementById('xp-dir');
+  if (dir) dir.textContent = info?.current || 'the Vanta Manager data folder';
+  const sub = document.getElementById('xp-sub');
+  if (sub) sub.textContent = `This writes the saved .ROBLOSECURITY cookie of ${list.length} account${list.length === 1 ? '' : 's'} into one plain-text file.`;
+  document.getElementById('xp-ask').style.display = '';
+  document.getElementById('xp-done').style.display = 'none';
+  document.getElementById('xp-status').classList.add('hidden');
+  openModal('m-export');
+}
+
+async function runExportCookies() {
+  const ids = selVisible().map(a => a.id);
+  const format = document.querySelector('input[name="xp-format"]:checked')?.value || 'cookies';
+  const btn = document.getElementById('xp-go');
+  if (btn) { btn.disabled = true; btn.textContent = 'Exporting…'; }
+  let res = null, err = '';
+  try { res = await api.exportCookies(ids, format); }
+  catch (e) { err = typeof e === 'string' ? e : (e?.message || String(e)); }
+  if (btn) { btn.disabled = false; btn.textContent = 'Export'; }
+  if (!res || !res.ok) {
+    setStatus('xp-status', 'err', '<span class="material-icons-round">cancel</span><span>' + esc(err || (res && res.error) || 'Export failed') + '</span>');
+    return;
+  }
+  _xpPath = res.path || '';
+  const skips = res.skipped || [];
+  document.getElementById('xp-ask').style.display = 'none';
+  document.getElementById('xp-done').style.display = '';
+  document.getElementById('xp-done-sub').textContent =
+    `${res.exported} cookie${res.exported === 1 ? '' : 's'} written to the folder below.`;
+  document.getElementById('xp-done-path').textContent = _xpPath || 'unknown path';
+  document.getElementById('xp-skips').innerHTML = skips.length
+    ? '<b>Skipped ' + skips.length + ':</b> ' + skips.map(s => esc(s.username + ' (' + s.reason + ')')).join(', ')
+    : '';
+  logEntry(skips.length ? 'warn' : 'ok', 'cookie', `Exported ${res.exported} cookie(s) to ${_xpPath}` + (skips.length ? `, skipped ${skips.length}` : ''), null);
+}
+
+function copyExportPath() {
+  if (!_xpPath) { toast('Nothing to copy', 'err'); return; }
+  navigator.clipboard.writeText(_xpPath).then(() => toast('Path copied', 'ok')).catch(() => toast('Could not copy the path', 'err'));
+}
+
 function render() {
   const grid = document.getElementById('grid'), empty = document.getElementById('empty');
   paintAcctSub();
+  paintBulkBar();
   if (!accounts.length) { grid.innerHTML = ''; empty.style.display = 'flex'; paintWelcome(); return; }
   empty.style.display = 'none';
   const list = visibleAccounts();
@@ -1819,6 +1944,7 @@ function render() {
     card.addEventListener('contextmenu', e => { e.preventDefault(); showCardMenu(card.dataset.id, e.clientX, e.clientY); });
   });
   initDrag(fresh);
+  paintSel();
   paintRunTimes();
   paintPreviews();
   // A picture that never arrives falls back to the account's letter.
@@ -1850,6 +1976,7 @@ function cardMarkup(a, avMark, draftMark) {
         <span class="card-follow-sep"></span>
       </div>
       <div class="card-row">
+        <label class="card-sel" title="Select - Ctrl+A takes everything in view, Shift+click takes a range" onclick="event.stopPropagation()"><input class="card-sel-box" type="checkbox" value="${esc(a.id)}" onchange="toggleSel(${jsArg(a.id)}, event.shiftKey)" aria-label="Select ${esc(a.nickname || a.username || 'account')}"/></label>
         <button class="btn btn-launch" onclick="cardPrimaryAction(${jsArg(a.id)})">
           <span class="lbl-start">Start</span><span class="lbl-stop">Stop</span><span class="lbl-wait"><span class="spin"></span>Starting</span>
         </button>
@@ -2099,7 +2226,9 @@ function initDrag(cards) {
 
     startEl.addEventListener('mousedown', e => {
       if (e.button !== 0) return;
-      if (e.target.closest('button,input')) return;
+      // Most of the select box is the label's padding, so excluding only the
+      // input would let a click near its edge start a drag instead.
+      if (e.target.closest('button,input,label.card-sel')) return;
       e.preventDefault();
 
       _dragging = card;
@@ -3296,6 +3425,8 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); logFind(e.shiftKey); return; }
     if (e.key === 'Escape') { e.preventDefault(); closeLogFind(); return; }
   }
+  // A selection is throwaway, so Esc drops it. An open modal still takes the key.
+  if (e.key === 'Escape' && _sel.size && !document.querySelector('.overlay.open')) { clearSel(); return; }
   if (e.key === 'Escape') {
     const lf = document.getElementById('log-find');
     if (lf && lf.style.display !== 'none') { closeLogFind(); return; }
@@ -3324,6 +3455,13 @@ document.addEventListener('keydown', e => {
       && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) {
     e.preventDefault();
     document.getElementById('acct-search')?.focus();
+  }
+  // Ctrl/Cmd+A takes the accounts in view. Guarded the same way as "/": bound
+  // unconditionally it would eat select-all inside the cookie box.
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')
+      && document.getElementById('page-accounts')?.classList.contains('active')
+      && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '')) {
+    e.preventDefault(); selectVisible();
   }
   if ((e.ctrlKey || e.metaKey) && e.key === 's' && document.getElementById('m-edit').classList.contains('open')) {
     e.preventDefault(); saveEdit();

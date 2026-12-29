@@ -33,6 +33,7 @@
     removeAccount: (id) => invoke('accounts_remove', { id }),
     updateAccount: (id, data) => invoke('accounts_update', { id, data }),
     reorderAccounts: (ids) => invoke('accounts_reorder', { ids }),
+    exportCookies: (ids, format) => invoke('accounts_export_cookies', { ids, format }),
 
     loadPackages: () => invoke('packages_load'),
     savePackages: (packages) => invoke('packages_save', { packages }),

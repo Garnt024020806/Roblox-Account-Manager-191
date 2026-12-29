@@ -167,6 +167,7 @@ pub fn run() {
             commands::accounts_remove,
             commands::accounts_update,
             commands::accounts_reorder,
+            commands::accounts_export_cookies,
             commands::packages_load,
             commands::packages_save,
             commands::genhistory_read,

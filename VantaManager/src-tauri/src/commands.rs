@@ -264,6 +264,78 @@ pub fn accounts_reorder(state: State<AppState>, ids: Vec<String>) -> Result<bool
     Ok(true)
 }
 
+/// The selected accounts' stored cookies, written to one plain-text file in the
+/// data folder. Read from the store rather than from the renderer so the count
+/// matches what is sealed on disk, and so an account whose cookie failed to
+/// decrypt is reported instead of exported as a blank line.
+///
+/// The caller confirms the destination first: whatever mode the store uses, the
+/// file itself is unprotected.
+#[tauri::command]
+pub fn accounts_export_cookies(state: State<AppState>, ids: Vec<String>, format: String) -> Value {
+    let list = storage::load_accounts(&state);
+    let mut rows: Vec<(String, String)> = Vec::new();
+    let mut skipped: Vec<Value> = Vec::new();
+    for id in &ids {
+        let Some(a) = list.iter().find(|a| account_id(a) == Some(id.as_str())) else {
+            skipped.push(json!({ "username": id, "reason": "no longer saved" }));
+            continue;
+        };
+        let info = storage::AccountInfo::from_value(a);
+        let name = info.display(id).to_owned();
+        if a.get("_cookieInvalid").and_then(Value::as_bool) == Some(true) {
+            skipped.push(json!({ "username": name, "reason": "cookie unreadable under the current key" }));
+            continue;
+        }
+        if info.cookie.trim().is_empty() {
+            skipped.push(json!({ "username": name, "reason": "no cookie saved" }));
+            continue;
+        }
+        rows.push((name, info.cookie));
+    }
+    if rows.is_empty() {
+        return json!({ "ok": false, "exported": 0, "skipped": skipped,
+            "error": "None of the selected accounts had a readable cookie, so no file was written." });
+    }
+
+    let body = if format == "netscape" {
+        let mut s = String::from(
+            "# Netscape HTTP Cookie File\n\
+             # .ROBLOSECURITY for every account listed, exported by Vanta Manager.\n\
+             # Session rows: they stay valid only as long as Roblox does not rotate the cookie.\n\
+             # Domain\tIncludeSubdomains\tPath\tSecure\tExpiry\tName\tValue\n",
+        );
+        for (_, cookie) in &rows {
+            s.push_str(&format!(".roblox.com\tTRUE\t/\tTRUE\t0\t.ROBLOSECURITY\t{}\n", cookie.trim()));
+        }
+        s
+    } else {
+        rows.iter().map(|(_, c)| c.trim()).collect::<Vec<_>>().join("\n") + "\n"
+    };
+
+    // Timestamped so a second export never overwrites the first, and so the
+    // user can delete the old ones on their own schedule.
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let dir = crate::paths::app_data_dir();
+    let mut path = dir.join(format!("cookies-{stamp}.txt"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("cookies-{stamp}-{n}.txt"));
+        n += 1;
+    }
+    if let Err(e) = std::fs::write(&path, body) {
+        return json!({ "ok": false, "exported": 0, "skipped": skipped,
+            "error": format!("Could not write the file: {e}") });
+    }
+    json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "exported": rows.len(),
+        "names": rows.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "skipped": skipped,
+    })
+}
+
 // ---- packages ----
 #[tauri::command]
 pub fn packages_load() -> Vec<Value> {
