@@ -10,6 +10,8 @@ use tauri::{AppHandle, Manager};
 // ---- singleton mutex ----
 // The helper owns ROBLOX_singletonMutex on a dedicated thread for the whole
 // session (see helper.rs / MutexHolder in RobloxNative.cs).
+const HOLDER_WARN_COOLDOWN_MS: i64 = 120_000;
+
 pub async fn start_mutex_holder(app: &AppHandle, state: &AppState) {
     if helper::ensure(app, state).await.is_none() {
         eprintln!("[mutex] native helper unavailable");
@@ -33,7 +35,18 @@ pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
         return;
     }
     set_multi_instance(app, state, true).await;
-    if !helper::is_holding_mutex(state).await {
+    if helper::is_holding_mutex(state).await {
+        return;
+    }
+    // A batch of launches all fails the same way; the machine-wide handle scan
+    // below is the expensive part, so both are skipped inside the cooldown.
+    let now = super::now_ms();
+    if now - state.holder_warn_ms.load(Ordering::Relaxed) < HOLDER_WARN_COOLDOWN_MS {
+        return;
+    }
+    state.holder_warn_ms.store(now, Ordering::Relaxed);
+    let holders = super::process::foreign_singleton_holders(app, state).await;
+    if holders.is_empty() {
         emit_log(
             app,
             "warn",
@@ -41,7 +54,19 @@ pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
             "Could not take Roblox's single-instance lock. If new instances close right away, close any open Roblox windows and try again.",
             None,
         );
+        return;
     }
+    emit_log(
+        app,
+        "warn",
+        "launch",
+        &format!(
+            "Could not take Roblox's single-instance lock; {} still hold it: {}. New instances will close themselves unless you close those first.",
+            holders.len(),
+            holders.join(", ")
+        ),
+        None,
+    );
 }
 
 // ---- shared sign-in file ----

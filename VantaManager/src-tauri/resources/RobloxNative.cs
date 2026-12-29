@@ -39,6 +39,10 @@
 //   pids                          -> comma-separated RobloxPlayerBeta PIDs
 //   closehandles[|pid,pid,...]    -> number of singleton handles closed; the
 //                                    listed PIDs are exempt
+//   whoholds                      -> "pid:image.exe,..." for every process with
+//                                    an open handle to either singleton name.
+//                                    Scans the whole machine, not just Roblox,
+//                                    and closes nothing
 //   mutex|on, mutex|off, mutex|rehold -> 1 if held afterwards, else 0
 //   volume|<0-100>                -> number of audio sessions changed
 //   watch|<ms>                    -> ok (0 stops the watcher, minimum 250)
@@ -298,6 +302,7 @@ internal static class Daemon
                 case "ping":         Protocol.Reply(id, "pong"); break;
                 case "pids":         Protocol.Reply(id, RobloxProcesses.PidList()); break;
                 case "closehandles": HandleCloseHandles(id, p); break;
+                case "whoholds":     Protocol.Reply(id, HandleCloser.FindHolders()); break;
                 case "mutex":        HandleMutex(id, p); break;
                 case "volume":       HandleVolume(id, p); break;
                 case "watch":        HandleWatch(id, p); break;
@@ -774,6 +779,34 @@ internal static class RobloxProcesses
         return Find(pids) ? pids.ToArray() : null;
     }
 
+    // Every process on the machine as PID -> lower-case image name, from the
+    // same buffer walk as Find(). Only the whoholds diagnostic calls it, so it
+    // is allowed to allocate; Find() stays allocation-free because the PID
+    // watcher runs it every 2 seconds.
+    public static bool FindAll(Dictionary<int, string> into)
+    {
+        into.Clear();
+        lock (_lock)
+        {
+            if (!_buffer.Query()) return false;
+            long start = _buffer.Pointer.ToInt64();
+            long end = start + _buffer.Size;
+            long offset = 0;
+            while (true)
+            {
+                IntPtr entry = new IntPtr(start + offset);
+                int pid = (int)Marshal.ReadIntPtr(entry, ProcessIdOffset).ToInt64();
+                string name = ImageNameOf(entry);
+                if (name != null && !into.ContainsKey(pid)) into[pid] = name;
+                int next = Marshal.ReadInt32(entry);
+                if (next <= 0) break;
+                offset += next;
+                if (start + offset >= end) break;
+            }
+        }
+        return true;
+    }
+
     public static string PidList()
     {
         var pids = new List<int>();
@@ -790,6 +823,25 @@ internal static class RobloxProcesses
             text.Append(pids[i].ToString(CultureInfo.InvariantCulture));
         }
         return text.ToString();
+    }
+
+    // Null for the entries with no image name at all (the idle System process
+    // and anything that vanished mid-scan); FindAll skips those, so a holder is
+    // only ever reported under a name we actually read.
+    static string ImageNameOf(IntPtr entry)
+    {
+        int bytes = (ushort)Marshal.ReadInt16(entry, ImageNameLengthOffset);
+        if (bytes <= 0 || (bytes & 1) != 0 || bytes > 1024) return null;
+        IntPtr chars = Marshal.ReadIntPtr(entry, ImageNameBufferOffset);
+        if (chars == IntPtr.Zero) return null;
+        int len = bytes / 2;
+        var buf = new char[len];
+        for (int i = 0; i < len; i++)
+        {
+            char c = (char)Marshal.ReadInt16(chars, i * 2);
+            buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+        }
+        return new string(buf);
     }
 
     static bool ImageNameMatches(IntPtr entry)
@@ -1077,6 +1129,7 @@ internal static class HandleCloser
     [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool DuplicateHandle(IntPtr sourceProcess, IntPtr sourceHandle, IntPtr targetProcess, out IntPtr targetHandle, int access, bool inherit, int options);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern int GetCurrentProcessId();
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("ntdll.dll")] static extern int NtQueryObject(IntPtr handle, int infoClass, IntPtr buffer, int length, out int returnLength);
 
@@ -1145,11 +1198,73 @@ internal static class HandleCloser
         }
     }
 
+    // Which processes hold a handle to either singleton name, as
+    // "pid:image.exe,..." (empty when none). Nothing is closed, and unlike
+    // closehandles this walks EVERY process: whatever stops a launch is usually
+    // not a Roblox one, and naming it is the whole point. A machine-wide scan
+    // costs a second or two, so the launch path only asks once it has already
+    // failed to take the lock.
+    public static string FindHolders()
+    {
+        lock (_lock)
+        {
+            var names = new Dictionary<int, string>();
+            if (!RobloxProcesses.FindAll(names)) throw new InvalidOperationException("could not enumerate processes");
+            int self = GetCurrentProcessId();
+            var targets = new HashSet<int>();
+            foreach (KeyValuePair<int, string> pair in names)
+                if (pair.Key != self) targets.Add(pair.Key);
+            if (targets.Count == 0) return "";
+
+            try
+            {
+                if (!_table.Query()) throw new InvalidOperationException("could not read the system handle table");
+                if (_scratch == IntPtr.Zero) _scratch = Marshal.AllocHGlobal(ScratchSize);
+                var found = new List<int>();
+                Walk(targets, true, delegate(int pid, IntPtr process, IntPtr sourceHandle)
+                {
+                    found.Add(pid);
+                    return false; // one handle is enough to name this process
+                });
+                found.Sort();
+                var text = new StringBuilder();
+                foreach (int pid in found)
+                {
+                    if (text.Length > 0) text.Append(',');
+                    text.Append(pid.ToString(CultureInfo.InvariantCulture)).Append(':').Append(names[pid]);
+                }
+                return text.ToString();
+            }
+            finally
+            {
+                _table.Trim();
+            }
+        }
+    }
+
+    // Called for each handle naming one of Roblox's singleton objects. Return
+    // false to stop looking at that process; closehandles never does, since one
+    // process can hold both names.
+    delegate bool SingletonMatch(int pid, IntPtr process, IntPtr sourceHandle);
+
     static int Scan(HashSet<int> targets, bool includeMutex)
     {
         int closed = 0;
+        Walk(targets, includeMutex, delegate(int pid, IntPtr process, IntPtr sourceHandle)
+        {
+            IntPtr ignored;
+            if (DuplicateHandle(process, sourceHandle, IntPtr.Zero, out ignored, 0, false, DUPLICATE_CLOSE_SOURCE))
+                closed++;
+            return true;
+        });
+        return closed;
+    }
+
+    static void Walk(HashSet<int> targets, bool includeMutex, SingletonMatch onMatch)
+    {
         IntPtr self = GetCurrentProcess(); // pseudo-handle, never closed
         var processes = new Dictionary<int, IntPtr>();
+        var settled = new HashSet<int>();
         try
         {
             long count = Marshal.ReadIntPtr(_table.Pointer).ToInt64();
@@ -1162,7 +1277,7 @@ internal static class HandleCloser
                 IntPtr entry = new IntPtr(entries + i * EntrySize);
 
                 int pid = (int)Marshal.ReadIntPtr(entry, PidOffset).ToInt64();
-                if (!targets.Contains(pid)) continue;
+                if (!targets.Contains(pid) || settled.Contains(pid)) continue;
 
                 int typeIndex = (ushort)Marshal.ReadInt16(entry, TypeIndexOffset);
                 bool mayCarryName;
@@ -1170,7 +1285,11 @@ internal static class HandleCloser
                 if (typeKnown && !mayCarryName) continue;
 
                 IntPtr process = OpenOnce(processes, pid);
-                if (process == IntPtr.Zero) continue;
+                if (process == IntPtr.Zero)
+                {
+                    settled.Add(pid); // no access now means none of its handles are readable either
+                    continue;
+                }
 
                 IntPtr sourceHandle = Marshal.ReadIntPtr(entry, HandleOffset);
                 IntPtr local;
@@ -1201,9 +1320,7 @@ internal static class HandleCloser
                         || (includeMutex && name.IndexOf(MutexName, StringComparison.Ordinal) >= 0);
                     if (!isTarget) continue;
 
-                    IntPtr ignored;
-                    if (DuplicateHandle(process, sourceHandle, IntPtr.Zero, out ignored, 0, false, DUPLICATE_CLOSE_SOURCE))
-                        closed++;
+                    if (!onMatch(pid, process, sourceHandle)) settled.Add(pid);
                 }
                 finally { CloseHandle(local); }
             }
@@ -1213,7 +1330,6 @@ internal static class HandleCloser
             foreach (IntPtr h in processes.Values)
                 if (h != IntPtr.Zero) CloseHandle(h);
         }
-        return closed;
     }
 
     // One OpenProcess per process per scan. A failure is remembered too, so

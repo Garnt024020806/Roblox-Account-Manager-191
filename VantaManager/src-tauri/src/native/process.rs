@@ -482,6 +482,41 @@ pub(super) async fn close_singleton_handles(app: &AppHandle, state: &AppState) {
     }
 }
 
+/// Every process with an open handle to one of Roblox's singleton names, as
+/// `pid:image.exe`. Only asked when the helper failed to take the lock, so the
+/// answer names what to close instead of telling the user to guess.
+pub(super) async fn foreign_singleton_holders(app: &AppHandle, state: &AppState) -> Vec<String> {
+    match crate::helper::call(app, state, "whoholds", crate::helper::SLOW_TIMEOUT).await {
+        Ok(reply) => foreign_holders(&reply),
+        Err(e) => {
+            eprintln!("[whoholds] {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// Drops the clients this app launched and this app itself: they are what the
+/// lock is being taken for, not what is in the way.
+fn foreign_holders(raw: &str) -> Vec<String> {
+    const OURS: &[&str] = &[
+        "roblox.exe",
+        "robloxplayerbeta.exe",
+        "robloxnative.exe",
+        "vantamanager.exe",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for entry in raw.split(',').map(str::trim) {
+        let Some((_, name)) = entry.split_once(':') else {
+            continue;
+        };
+        if OURS.contains(&name.to_ascii_lowercase().as_str()) || out.iter().any(|e| e == entry) {
+            continue;
+        }
+        out.push(entry.to_string());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +526,14 @@ mod tests {
         let set = parse_pid_list("12, 34,,x,56");
         assert_eq!(set, HashSet::from([12, 34, 56]));
         assert!(parse_pid_list("").is_empty());
+    }
+
+    #[test]
+    fn holder_list_keeps_only_what_is_in_the_way() {
+        let raw = "35692:realmultiinstance.exe,4242:robloxplayerbeta.exe,7:vantamanager.exe";
+        assert_eq!(foreign_holders(raw), ["35692:realmultiinstance.exe"]);
+        assert!(foreign_holders("").is_empty());
+        assert!(foreign_holders("7:robloxnative.exe,8:roblox.exe").is_empty());
     }
 
     #[test]

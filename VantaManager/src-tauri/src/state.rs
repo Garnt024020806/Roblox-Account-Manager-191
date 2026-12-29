@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 use tokio::process::Child;
@@ -24,6 +24,9 @@ pub struct AppState {
     pub helper_restarts: Mutex<Vec<i64>>,
     pub helper_next_attempt: Mutex<i64>,
     pub antiafk_on: AtomicBool,
+    /// When the "someone else holds Roblox's lock" warning last spoke, so a
+    /// batch of queued launches reports once instead of once per client.
+    pub holder_warn_ms: AtomicI64,
 
     pub native_helper_path: Mutex<Option<Option<std::path::PathBuf>>>, // Some(None) = unavailable
     pub account_pids: Mutex<HashMap<String, u32>>,
@@ -88,6 +91,7 @@ impl AppState {
             helper_restarts: Mutex::new(Vec::new()),
             helper_next_attempt: Mutex::new(0),
             antiafk_on: AtomicBool::new(false),
+            holder_warn_ms: AtomicI64::new(0),
             native_helper_path: Mutex::new(None),
             account_pids: Mutex::new(HashMap::new()),
             manual_priority: Mutex::new(HashMap::new()),
