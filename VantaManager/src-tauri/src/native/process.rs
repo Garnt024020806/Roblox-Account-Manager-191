@@ -97,6 +97,32 @@ fn parse_pid_list(payload: &str) -> HashSet<u32> {
         .collect()
 }
 
+/// Pids out of `tasklist /FO CSV /NH` rows: `"image.exe","1074","Console",…`.
+/// The "INFO: No tasks are running" line has no quoted second field, so it
+/// drops out on its own.
+fn csv_pids(payload: &str) -> Vec<u32> {
+    payload
+        .lines()
+        .filter_map(|line| {
+            line.split(',')
+                .nth(1)
+                .and_then(|f| f.trim_matches(|c| c == '"' || c == ' ').parse::<u32>().ok())
+        })
+        .collect()
+}
+
+/// Whether the process whoholds named for Roblox's lock is still that same
+/// process. A tasklist by image name costs a process, unlike the machine-wide
+/// handle table scan that produced the entry, so this can run before every
+/// launch; no answer at all keeps the app standing down rather than picking a
+/// fight over a lock that may still be held.
+pub(super) async fn rival_still_running(image: &str, pid: u32) -> bool {
+    match tasklist(image).await {
+        Some(out) => csv_pids(&out).contains(&pid),
+        None => true,
+    }
+}
+
 // Asks the resident helper instead of shelling out and regex-parsing CSV.
 // Falls back to tasklist() only if the helper can't be reached at all.
 async fn native_pids(app: &AppHandle, state: &AppState) -> Option<HashSet<u32>> {
@@ -540,6 +566,15 @@ mod tests {
         let set = parse_pid_list("12, 34,,x,56");
         assert_eq!(set, HashSet::from([12, 34, 56]));
         assert!(parse_pid_list("").is_empty());
+    }
+
+    #[test]
+    fn tasklist_rows_give_theirs_pids_and_nothing_else() {
+        let rows = "\"realmultiinstance.exe\",\"107408\",\"Console\",\"1\",\"704 K\"\n\
+                    \"realmultiinstance.exe\",\"107999\",\"Console\",\"1\",\"704 K\"";
+        assert_eq!(csv_pids(rows), vec![107408, 107999]);
+        assert!(csv_pids("INFO: No tasks are running which match the specified criteria.").is_empty());
+        assert!(csv_pids("").is_empty());
     }
 
     #[test]

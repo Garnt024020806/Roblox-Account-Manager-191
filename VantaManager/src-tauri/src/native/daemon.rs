@@ -19,6 +19,12 @@ pub async fn start_mutex_holder(app: &AppHandle, state: &AppState) {
 }
 
 pub async fn set_multi_instance(app: &AppHandle, state: &AppState, on: bool) {
+    if on {
+        // Asking for the lock by name - from the Settings switch - is the one
+        // moment standing down is dropped, so the app tries again. It re-yields
+        // on the next launch if the other tool still owns the name.
+        state.lock_rival.lock().unwrap().take();
+    }
     let cmd = if on { "mutex|on" } else { "mutex|off" };
     match helper::call(app, state, cmd, SLOW_TIMEOUT).await {
         Ok(reply) => helper::note_mutex_held(state, reply.trim() == "1").await,
@@ -26,12 +32,46 @@ pub async fn set_multi_instance(app: &AppHandle, state: &AppState, on: bool) {
     }
 }
 
-// Called before every launch. The startup hold can fail or be incomplete (a
-// client was already open, or started during the helper's first scan), and
-// nothing would otherwise retry it. A no-op in the helper when both names are
-// already held, so this costs one pipe round trip on the normal path.
+/// The holder entry of a tool whose job is Roblox multi-instance, as
+/// `(pid, image.exe)`, or None for a Roblox client this app can clear.
+fn rival_holder(entry: &str) -> Option<(u32, String)> {
+    if !is_multi_instance_tool(entry) {
+        return None;
+    }
+    let (pid, image) = entry.split_once(':')?;
+    Some((pid.trim().parse::<u32>().ok()?, image.trim().to_ascii_lowercase()))
+}
+
+/// Whether this app is standing down because that other tool won the name,
+/// re-reading the claim each time so closing it hands multi-instance back here.
+async fn yielding_to_rival(app: &AppHandle, state: &AppState) -> bool {
+    let rival = state.lock_rival.lock().unwrap().clone();
+    let Some((pid, image)) = rival else {
+        return false;
+    };
+    if super::process::rival_still_running(&image, pid).await {
+        return true;
+    }
+    *state.lock_rival.lock().unwrap() = None;
+    emit_log(
+        app,
+        "ok",
+        "launch",
+        &format!("{} is gone, so this app holds Roblox's single-instance lock again.", image),
+        None,
+    );
+    false
+}
+
+/// Called before every launch. The startup hold can fail or be incomplete (a
+/// client was already open, or started during the helper's first scan), and
+/// nothing would otherwise retry it. A no-op in the helper when both names are
+/// already held, so this costs one pipe round trip on the normal path.
 pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
     if !crate::settings::get_bool("multiInstance", true) {
+        return;
+    }
+    if yielding_to_rival(app, state).await {
         return;
     }
     set_multi_instance(app, state, true).await;
@@ -58,6 +98,26 @@ pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
         emit_log(app, "warn", "launch", msg, None);
         return;
     };
+    if let Some(rival) = holders.iter().find_map(|h| rival_holder(h)) {
+        // The other tool already defeats the same check and owns a name with one
+        // holder, so fighting it cannot work and costs a handle-closing pass on
+        // every launch, which would disturb the clients that are open. Stand
+        // down and say who has it; launching still goes through them.
+        *state.lock_rival.lock().unwrap() = Some(rival.clone());
+        emit_log(
+            app,
+            "warn",
+            "launch",
+            &format!(
+                "{} (pid {}) holds Roblox's single-instance lock. This app will not fight it - \
+                 multi-instance runs through that tool, so leave it open and start accounts here \
+                 as usual. Turning Multi-instance off here does the same thing permanently.",
+                rival.1, rival.0
+            ),
+            None,
+        );
+        return;
+    }
     if holders.is_empty() {
         emit_log(
             app,
@@ -73,26 +133,18 @@ pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
         "warn",
         "launch",
         &format!(
-            "Could not take Roblox's single-instance lock; {} still hold it: {}. {}",
+            "Could not take Roblox's single-instance lock; {} still hold it: {}. New instances will close themselves unless you close those first.",
             holders.len(),
-            holders.join(", "),
-            if holders.iter().any(|h| is_multi_instance_tool(h)) {
-                // Held by a peer rather than by a client this app can clear the
-                // name from, so re-holding will not fix it either.
-                "One of those is a program that defeats the same check, and the lock has a single owner - this app can take the name back from a Roblox client, not from that. Close the other tool, or turn Multi-instance off here and let it do the job."
-            } else {
-                "New instances will close themselves unless you close those first."
-            }
+            holders.join(", ")
         ),
         None,
     );
 }
 
-/// Whether a `pid:image.exe` holder entry looks like a program whose job is
-/// Roblox multi-instance, so the warning can say why retrying cannot help:
-/// `MutexHolder.Acquire` can only take the name back by closing the handle of a
-/// `robloxplayerbeta.exe`, and such a tool is not one. The image name changes
-/// the wording only - every holder is listed whatever it is called.
+/// Whether a `pid:image.exe` holder entry is a program whose whole job is
+/// Roblox multi-instance, which is what decides whether this app fights for the
+/// name or stands down: `MutexHolder.Acquire` can only take it back by closing
+/// the handle of a `robloxplayerbeta.exe`, and such a tool is not one.
 fn is_multi_instance_tool(entry: &str) -> bool {
     let image = entry.rsplit(':').next().unwrap_or("").to_ascii_lowercase();
     image.contains("multiinstance") || image.contains("multi_instance") || image.contains("multi-inst")
@@ -142,8 +194,13 @@ pub async fn sync_sign_in_protection(app: &AppHandle, state: &AppState) {
 
 // Re-acquires the mutex and re-closes any singleton handles. Roblox exiting
 // can leave the name in a state where a fresh acquire is the only way to be
-// certain we still own it, which is why kill-all runs this.
+// certain we still own it, which is why kill-all runs this. With a rival tool
+// holding the name there is nothing to re-acquire, and the attempt closes
+// handles of live clients for nothing.
 pub(super) async fn restart_mutex_holder(app: &AppHandle, state: &AppState) {
+    if yielding_to_rival(app, state).await {
+        return;
+    }
     match helper::call(app, state, "mutex|rehold", SLOW_TIMEOUT).await {
         Ok(reply) => helper::note_mutex_held(state, reply.trim() == "1").await,
         Err(e) => eprintln!("[mutex] rehold: {}", e),
@@ -187,6 +244,9 @@ pub fn reset_state_for_wipe(state: &AppState) {
     state.csrf_cache.lock().unwrap().clear();
     state.ticket_cache.lock().unwrap().clear();
     *state.last_launch_ts.lock().unwrap() = 0;
+    // Forget standing down for a rival tool: a fresh helper has to try the name
+    // again, and if that tool still owns it the next launch re-detects it.
+    *state.lock_rival.lock().unwrap() = None;
 }
 
 // ---- anti-AFK ----
@@ -271,10 +331,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rival_multi_instance_tool_changes_the_advice_not_the_list() {
+    fn a_multi_instance_tool_is_recognised_by_its_image_name() {
         assert!(is_multi_instance_tool("35692:realmultiinstance.exe"));
         assert!(is_multi_instance_tool("9:Some_Multi-Instance.exe"));
         assert!(!is_multi_instance_tool("4242:robloxplayerbeta.exe"));
         assert!(!is_multi_instance_tool("no-colon-entry"));
+    }
+
+    #[test]
+    fn standing_down_needs_both_a_pid_and_an_image() {
+        // The holder line this machine actually produced, with the image spelled
+        // however whoholds got it: the pid is what the re-check looks for.
+        assert_eq!(
+            rival_holder("107408:RealMultiInstance.exe"),
+            Some((107408, "realmultiinstance.exe".to_string()))
+        );
+        // A Roblox client is something this app can clear, so no standing down;
+        // and an entry it cannot re-check must not silence the app permanently.
+        assert_eq!(rival_holder("4242:robloxplayerbeta.exe"), None);
+        assert_eq!(rival_holder("realmultiinstance.exe"), None);
+        assert_eq!(rival_holder("notapid:multiinstance.exe"), None);
     }
 }

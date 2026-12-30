@@ -28,6 +28,14 @@ pub struct AppState {
     /// batch of queued launches reports once instead of once per client.
     pub holder_warn_ms: AtomicI64,
 
+    /// A rival multi-instance tool (an executor's own helper) won
+    /// ROBLOX_singletonMutex first. This app cannot take the name back -
+    /// closehandles only walks Roblox clients - so while that process is up the
+    /// app stands down instead of fighting: no hold attempt, no handle closing,
+    /// no warning per launch. Stored as (pid, image.exe) so the claim can be
+    /// re-checked cheaply and dropped the moment that tool is gone.
+    pub lock_rival: Mutex<Option<(u32, String)>>,
+
     pub native_helper_path: Mutex<Option<Option<std::path::PathBuf>>>, // Some(None) = unavailable
     pub account_pids: Mutex<HashMap<String, u32>>,
     pub manual_priority: Mutex<HashMap<String, String>>,
@@ -92,6 +100,7 @@ impl AppState {
             helper_next_attempt: Mutex::new(0),
             antiafk_on: AtomicBool::new(false),
             holder_warn_ms: AtomicI64::new(0),
+            lock_rival: Mutex::new(None),
             native_helper_path: Mutex::new(None),
             account_pids: Mutex::new(HashMap::new()),
             manual_priority: Mutex::new(HashMap::new()),
