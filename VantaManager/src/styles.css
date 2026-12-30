@@ -257,6 +257,10 @@ button:focus-visible,.nav-item:focus-visible,.tab-btn:focus-visible{outline:none
 .bulk-x{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:none;border-radius:50%;background:transparent;color:var(--t3);cursor:pointer;flex-shrink:0}
 .bulk-x:hover{background:var(--s3);color:var(--t1)}
 .bulk-x .material-icons-round{font-size:17px}
+/* the rejoin gap is a number, not a search box, so it drops the wide min-width */
+.bulk-num{width:66px;min-width:0;text-align:center;padding:0 8px}
+.bulk-num::-webkit-outer-spin-button,.bulk-num::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.bulk-unit{font-size:var(--fs-xs);color:var(--t3);white-space:nowrap}
 .xp-opts{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
 .xp-opt{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border:1px solid var(--bd);border-radius:var(--r2);background:var(--s1);cursor:pointer}
 .xp-opt input{margin:2px 0 0;accent-color:var(--ac);flex-shrink:0}
@@ -553,6 +557,12 @@ input[type=password]::-ms-reveal,input[type=password]::-ms-clear{display:none}
 .pkg-chip.ok{background:var(--gd);color:var(--green)}
 .pkg-chip.err{background:var(--rd);color:var(--red)}
 .pkg-chip .material-icons-round{font-size:11px}
+/* bulk rejoin reuses the package chips: wait/now/skip have no colour of their
+   own because only a result (ok/err) deserves one */
+.pkg-chip.wait{opacity:.55}
+.pkg-chip.now{background:var(--s4);color:var(--t1)}
+.pkg-chip.skip{opacity:.4}
+.pkg-chip .material-icons-round.rot{animation:spin 900ms linear infinite}
 .pkg-account-picker{max-height:240px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding-right:4px;scrollbar-width:thin;scrollbar-color:var(--s4) transparent}
 .pm-head{padding:22px 24px 18px;border-bottom:1px solid var(--bd)}
 .pm-title{font-size:var(--fs-xl);font-weight:700;letter-spacing:-.02em}

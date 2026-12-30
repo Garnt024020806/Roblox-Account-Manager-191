@@ -632,6 +632,10 @@ function applySettings() {
   // silently vanishing into the tray instead is a surprise worth opting into.
   const hideTray = document.getElementById('set-hidetotray');
   if (hideTray) hideTray.checked = !!settings.hideToTray;
+  // The rejoin gap lives in the bulk bar, so it is filled at boot rather than on
+  // first use; a saved value outside 20-60 comes back clamped.
+  const rjDelay = document.getElementById('bulk-rejoin-delay');
+  if (rjDelay) rjDelay.value = String(clampRejoinDelay(settings.rejoinDelaySec));
 }
 
 // Registered once from continueInit. It used to live in applySettings, which
@@ -1985,6 +1989,215 @@ async function runExportCookies() {
 function copyExportPath() {
   if (!_xpPath) { toast('Nothing to copy', 'err'); return; }
   navigator.clipboard.writeText(_xpPath).then(() => toast('Path copied', 'ok')).catch(() => toast('Could not copy the path', 'err'));
+}
+
+// ── Bulk rejoin ─────────────────────────────────────────────────────────────
+// Closes each selected client and starts it again, one window at a time. The
+// gap is the point of the feature: the server has to notice a player left
+// before that same account asks to come back, and a batch that starts all at
+// once loads every game on a machine still holding the rest. 20s is the floor
+// for that handover, 60s the ceiling so twenty accounts still finish inside a
+// session instead of looking like a hung app.
+const RJ_MIN_SEC = 20, RJ_MAX_SEC = 60, RJ_DEFAULT_SEC = 30;
+const RJ_ICON = { wait: 'hourglass_top', now: 'sync', ok: 'check_circle', err: 'error_outline', skip: 'skip_next' };
+let _rj = null;            // the running batch: { stop }, or null when idle
+let _rjState = new Map();  // accountId -> chip state, kept so a closed dialog can be reopened
+let _rjShown = null;       // the account list the chips on screen were built for
+
+/// Pure so the range is checkable without a DOM. A cleared box or a typed 5 is
+/// not a licence to start every client in the same second.
+function clampRejoinDelay(raw) {
+  const v = parseInt(raw, 10);
+  if (!Number.isFinite(v)) return RJ_DEFAULT_SEC;
+  return Math.min(RJ_MAX_SEC, Math.max(RJ_MIN_SEC, v));
+}
+function rejoinDelaySec() { return clampRejoinDelay(document.getElementById('bulk-rejoin-delay')?.value); }
+function rememberRejoinDelay() {
+  const el = document.getElementById('bulk-rejoin-delay');
+  if (!el) return;
+  const v = clampRejoinDelay(el.value);
+  if (el.value !== String(v)) el.value = String(v);
+  settings.rejoinDelaySec = v;
+  api.saveSettings({ rejoinDelaySec: v });
+}
+function rjName(a) { return a.nickname || a.username || a.id.slice(0, 8); }
+function rjChipHtml(a, state, note) {
+  return `<span class="pkg-chip ${state}" id="rj-chip-${esc(a.id)}" title="${esc(note || '')}"><span class="material-icons-round${state === 'now' ? ' rot' : ''}">${RJ_ICON[state] || RJ_ICON.wait}</span>${esc(rjName(a))}</span>`;
+}
+function rjSetChip(a, state, note) {
+  _rjState.set(a.id, state);
+  const el = document.getElementById('rj-chip-' + a.id);
+  if (el) el.outerHTML = rjChipHtml(a, state, note);
+}
+function rjStatus(html, kind) { setStatus('rj-status', kind || 'load', html); }
+function rjLock(on) {
+  document.querySelectorAll('input[name="rj-mode"]').forEach(r => { r.disabled = on; });
+  const el = document.getElementById('bulk-rejoin-delay');
+  if (el) el.disabled = on;
+}
+
+// Sleeps between windows, ticking the countdown so a 60s gap reads as work in
+// progress rather than a hang. Stop ends it through `_rj.wake` instead of
+// waiting for the next tick - a hidden window gets its timers throttled by the
+// webview, and a second-per-second poll would then hold the batch long after
+// the user pressed the button. The deadline itself is wall-clock, so throttling
+// can delay the display but never start a window early.
+function rjCountdown(ms, tick) {
+  return new Promise(resolve => {
+    const endAt = Date.now() + ms;
+    let settled = false;
+    const finish = stopped => {
+      if (settled) return;
+      settled = true;
+      clearInterval(timer);
+      if (_rj) _rj.wake = null;
+      resolve(stopped);
+    };
+    const step = () => {
+      if (_rj && _rj.stop) return finish(true);
+      const left = Math.ceil((endAt - Date.now()) / 1000);
+      if (left <= 0) return finish(false);
+      tick(left);
+    };
+    const timer = setInterval(step, 1000);
+    if (_rj) _rj.wake = () => finish(true);
+    step();
+  });
+}
+
+function askRejoin() {
+  const list = selVisible();
+  if (!list.length) { toast('Select some accounts first', 'err'); return; }
+  const ids = list.map(a => a.id);
+  // Reopening during a run, or right after one, keeps the chips as they are:
+  // that row is the result the user came back to read. A different selection is
+  // a different job, so only that case gets a fresh list.
+  const sameAsShown = _rjShown && _rjShown.length === ids.length && _rjShown.every((x, i) => x === ids[i]);
+  if (!_rj && !sameAsShown) {
+    _rjShown = ids;
+    _rjState = new Map(ids.map(id => [id, 'wait']));
+    const box = document.getElementById('rj-list');
+    if (box) box.innerHTML = list.map(a => rjChipHtml(a, 'wait', 'Queued')).join('');
+    const st = document.getElementById('rj-status');
+    if (st) st.classList.add('hidden');
+  }
+  const running = list.filter(a => _launchedIds.has(a.id)).length;
+  const sub = document.getElementById('rj-sub');
+  if (sub) sub.textContent = `${list.length} account${list.length === 1 ? '' : 's'}, one window every ${rejoinDelaySec()}s. `
+    + (running === list.length ? 'Each one is closed, then started again.'
+      : running ? `${running} are running and get restarted; ${list.length - running} that are not just start.`
+        : 'None are running, so this starts them in order.');
+  const prev = document.getElementById('bulk-rejoin-delay');
+  if (prev) prev.value = String(rejoinDelaySec());
+  openModal('m-rejoin');
+}
+
+function stopRejoin() {
+  if (!_rj) return;
+  _rj.stop = true;
+  const b = document.getElementById('rj-stop');
+  if (b) { b.disabled = true; b.textContent = 'Stopping…'; }
+  // Waking the gap ends the wait now rather than on some later tick, and
+  // cancelling the account in flight is the part that actually stops a window:
+  // roblox_launch waits on the launch lock, staggers, fetches a CSRF token and
+  // retries its ticket, so without this the client still starts after Stop.
+  if (_rj.wake) _rj.wake();
+  if (_rj.current) void api.cancelLaunch(_rj.current);
+  rjStatus('Stopping after this window…', 'load');
+}
+
+async function runRejoin() {
+  if (_rj) return;
+  const list = selVisible();
+  if (!list.length) { closeModal('m-rejoin'); return; }
+  const mode = document.querySelector('input[name="rj-mode"]:checked')?.value || 'same';
+  const gapMs = rejoinDelaySec() * 1000;
+  const go = document.getElementById('rj-go'), stopBtn = document.getElementById('rj-stop'), cancel = document.getElementById('rj-cancel');
+  _rj = { stop: false, wake: null, current: null };
+  _rjShown = list.map(a => a.id);
+  _rjState = new Map(list.map(a => [a.id, 'wait']));
+  const box = document.getElementById('rj-list');
+  if (box) box.innerHTML = list.map(a => rjChipHtml(a, 'wait', 'Queued')).join('');
+  if (go) { go.disabled = true; go.textContent = 'Rejoining…'; }
+  if (cancel) cancel.style.display = 'none';
+  if (stopBtn) { stopBtn.style.display = ''; stopBtn.disabled = false; stopBtn.textContent = 'Stop'; }
+  rjLock(true);
+  let okCount = 0, errCount = 0, skipCount = 0;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    const name = rjName(a);
+    if (_rj.stop) break;
+    if (!a.cookie) {
+      errCount++;
+      rjSetChip(a, 'err', 'No saved cookie');
+      logEntry('err', 'launch', `Rejoin skipped for ${name}: no saved cookie`, { accountId: a.id });
+      continue;
+    }
+    let target = (a.gameTarget || '').trim() || null;
+    let how = target ? 'saved target' : 'Roblox home';
+    rjSetChip(a, 'now', mode === 'same' ? 'Asking which server it is on…' : 'Restarting…');
+    rjStatus(`(${i + 1}/${list.length}) <b>${esc(name)}</b> - ${mode === 'same' ? 'looking for its server' : 'starting a fresh server'}`, 'load');
+    // Self-lookup, on purpose: presence is also how the Follow box finds a
+    // friend's server, and it is the only place the running jobId lives.
+    if (mode === 'same' && a.username) {
+      try {
+        const f = await api.followUser(a.cookie, a.username);
+        if (f && f.target) { target = f.target; how = 'same server'; }
+      } catch (e) {
+        const why = typeof e === 'string' ? e : (e?.message || 'no reason given');
+        logEntry('warn', 'launch', `No server found for ${name} (${why}); joining the saved target instead`, { accountId: a.id });
+      }
+    }
+    if (_rj.stop) break;
+    rjStatus(`(${i + 1}/${list.length}) <b>${esc(name)}</b> - ${how === 'same server' ? 'back to the same server' : 'a fresh server'}`, 'load');
+    // Killing first is what makes this a rejoin rather than a second client.
+    // kill_account_roblox drops the account from the watcher, so "relaunch on
+    // disconnect" cannot fire its own start behind our back.
+    _rj.current = a.id;
+    try { await api.killOneRoblox(a.id); } catch {}
+    let res;
+    try { res = await api.launchRoblox(a.id, a.cookie, target, false); }
+    catch (e) { res = { success: false, error: e?.message || String(e) }; }
+    if (!res) res = { success: false, error: 'Launch failed' };
+    _rj.current = null;
+    if (res.success) {
+      okCount++;
+      rjSetChip(a, 'ok', 'Rejoined (' + how + ')');
+      logEntry('ok', 'launch', `Rejoined ${name} (${how})`, { accountId: a.id, username: a.username || null });
+    } else if (res.cancelled) {
+      // Stop pressed while this one was still queuing or fetching its ticket.
+      skipCount++;
+      rjSetChip(a, 'skip', 'Stopped before it started');
+    } else {
+      errCount++;
+      rjSetChip(a, 'err', res.error || 'Launch failed');
+      logEntry('err', 'launch', `Rejoin failed for ${name}: ${res.error || 'unknown error'}`, { accountId: a.id });
+      _flagCookieMaybeDead(a.id, res.error);
+    }
+    // A launch can sit on the queue for tens of seconds, so Stop pressed during
+    // one takes effect here rather than after another gap nobody is waiting for.
+    if (_rj.stop) break;
+    if (i + 1 < list.length && await rjCountdown(gapMs,
+      left => rjStatus(`Next window in ${left}s (${i + 2}/${list.length})`, 'load'))) break;
+  }
+  if (_rj && _rj.stop) {
+    for (const a of list) {
+      if (_rjState.get(a.id) === 'wait') { rjSetChip(a, 'skip', 'Not started - stopped'); skipCount++; }
+    }
+  }
+  _rj = null;
+  rjLock(false);
+  if (go) { go.disabled = false; go.textContent = 'Rejoin'; }
+  if (stopBtn) { stopBtn.style.display = 'none'; stopBtn.disabled = false; stopBtn.textContent = 'Stop'; }
+  if (cancel) cancel.style.display = '';
+  const parts = [`${okCount} of ${list.length} rejoined`];
+  if (errCount) parts.push(`${errCount} failed`);
+  if (skipCount) parts.push(`${skipCount} not started`);
+  rjStatus(parts.join(', ') + ` - ${mode === 'same' ? 'same server' : 'fresh server'}, ${Math.round(gapMs / 1000)}s apart`,
+    errCount || skipCount ? 'err' : 'ok');
+  logEntry(errCount || skipCount ? 'warn' : 'ok', 'launch',
+    `Bulk rejoin (${mode === 'same' ? 'same server' : 'fresh server'}, ${Math.round(gapMs / 1000)}s apart): ${parts.join(', ')}`, null);
+  toast(`Rejoin done: ${okCount}/${list.length}`, errCount || skipCount ? 'err' : 'ok');
 }
 
 function render() {

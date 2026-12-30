@@ -112,6 +112,13 @@ window.DEFAULT_THEME = 'dark';
           <input type="text" id="bulk-target" class="bulk-input" placeholder="Game ID or server link" aria-label="Game target for the selected accounts" spellcheck="false" autocomplete="off" onkeydown="if(event.key==='Enter'){event.preventDefault();bulkSetTarget();}"/>
           <button class="btn btn-ghost bulk-btn" id="bulk-apply" onclick="bulkSetTarget()">Set game</button>
           <span class="bulk-sep" aria-hidden="true"></span>
+          <span class="bulk-unit">Gap</span>
+          <input type="number" id="bulk-rejoin-delay" class="bulk-input bulk-num" min="20" max="60" step="5" value="30"
+                 inputmode="numeric" aria-label="Seconds to wait before each next rejoin window"
+                 title="Seconds between rejoin windows (20-60)" onchange="rememberRejoinDelay()"/>
+          <span class="bulk-unit">s</span>
+          <button class="btn btn-out bulk-btn" id="bulk-rejoin" onclick="askRejoin()"><span class="material-icons-round bulk-ico">autorenew</span>Start rejoin game</button>
+          <span class="bulk-sep" aria-hidden="true"></span>
           <button class="btn btn-out bulk-btn" onclick="askBulkPerf()"><span class="material-icons-round bulk-ico">tune</span>Set performance</button>
           <button class="btn btn-out bulk-btn" onclick="askExportCookies()"><span class="material-icons-round bulk-ico">download</span>Export cookies</button>
           <button class="btn btn-ghost bulk-btn bulk-push" onclick="selectVisible()">Select all</button>
@@ -979,6 +986,24 @@ window.DEFAULT_THEME = 'dark';
         <button class="btn btn-ghost" onclick="copyExportPath()">Copy path</button>
         <button class="btn btn-primary" onclick="closeModal('m-export')">Done</button>
       </div>
+    </div>
+  </div>
+</div>
+<!-- bulk rejoin: restart each selected client into its game, one window at a time -->
+<div class="overlay" id="m-rejoin" data-backdrop-close="true">
+  <div class="modal" onclick="event.stopPropagation()" style="width:460px">
+    <div class="modal-title">Start rejoin game</div>
+    <div class="modal-sub" id="rj-sub"></div>
+    <div class="xp-opts">
+      <label class="xp-opt"><input type="radio" name="rj-mode" value="same" checked/><span><b>Same server</b><i>Asks Roblox which server each account is on and puts it back there, so a batch stays together. An account whose server is hidden falls back to a fresh one in the same game.</i></span></label>
+      <label class="xp-opt"><input type="radio" name="rj-mode" value="new"/><span><b>Fresh server</b><i>Joins the saved game target again and lets Roblox pick the server - a server hop for every account.</i></span></label>
+    </div>
+    <div class="pkg-progress" id="rj-list"></div>
+    <div class="mst hidden" id="rj-status"></div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" id="rj-cancel" onclick="closeModal('m-rejoin')">Cancel</button>
+      <button class="btn btn-out" id="rj-stop" style="display:none" onclick="stopRejoin()">Stop</button>
+      <button class="btn btn-danger" id="rj-go" onclick="runRejoin()">Rejoin</button>
     </div>
   </div>
 </div>
