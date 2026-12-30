@@ -484,32 +484,46 @@ pub(super) async fn close_singleton_handles(app: &AppHandle, state: &AppState) {
 
 /// Every process with an open handle to one of Roblox's singleton names, as
 /// `pid:image.exe`. Only asked when the helper failed to take the lock, so the
-/// answer names what to close instead of telling the user to guess.
-pub(super) async fn foreign_singleton_holders(app: &AppHandle, state: &AppState) -> Vec<String> {
+/// answer names what to close instead of telling the user to guess. None means
+/// the helper could not be asked at all, which is a different story from
+/// "nobody is in the way" and must not turn into the close-your-windows hint.
+pub(super) async fn foreign_singleton_holders(
+    app: &AppHandle,
+    state: &AppState,
+) -> Option<Vec<String>> {
     match crate::helper::call(app, state, "whoholds", crate::helper::SLOW_TIMEOUT).await {
-        Ok(reply) => foreign_holders(&reply),
+        Ok(reply) => {
+            let tracked: HashSet<u32> = state
+                .account_pids
+                .lock()
+                .unwrap()
+                .values()
+                .copied()
+                .collect();
+            Some(foreign_holders(&reply, &tracked, std::process::id()))
+        }
         Err(e) => {
             eprintln!("[whoholds] {}", e);
-            Vec::new()
+            None
         }
     }
 }
 
 /// Drops the clients this app launched and this app itself: they are what the
-/// lock is being taken for, not what is in the way.
-fn foreign_holders(raw: &str) -> Vec<String> {
-    const OURS: &[&str] = &[
-        "roblox.exe",
-        "robloxplayerbeta.exe",
-        "robloxnative.exe",
-        "vantamanager.exe",
-    ];
+/// lock is being taken for, not what is in the way. Ownership is judged by the
+/// PID the client was launched under, not by the image name: a Roblox window
+/// the user opened themselves is RobloxPlayerBeta.exe too, and it is the most
+/// likely thing holding the lock shut.
+fn foreign_holders(raw: &str, tracked_pids: &HashSet<u32>, self_pid: u32) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for entry in raw.split(',').map(str::trim) {
-        let Some((_, name)) = entry.split_once(':') else {
+        let Some((pid, _)) = entry.split_once(':') else {
             continue;
         };
-        if OURS.contains(&name.to_ascii_lowercase().as_str()) || out.iter().any(|e| e == entry) {
+        let Ok(pid) = pid.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid || tracked_pids.contains(&pid) || out.iter().any(|e| e == entry) {
             continue;
         }
         out.push(entry.to_string());
@@ -530,10 +544,23 @@ mod tests {
 
     #[test]
     fn holder_list_keeps_only_what_is_in_the_way() {
-        let raw = "35692:realmultiinstance.exe,4242:robloxplayerbeta.exe,7:vantamanager.exe";
-        assert_eq!(foreign_holders(raw), ["35692:realmultiinstance.exe"]);
-        assert!(foreign_holders("").is_empty());
-        assert!(foreign_holders("7:robloxnative.exe,8:roblox.exe").is_empty());
+        // 4242 is a client this app launched, 7 is this app itself. 9000 is a
+        // Roblox the user opened by hand: same image name as our clients, but
+        // it is the one actually blocking the lock, so it must stay.
+        let tracked = HashSet::from([4242]);
+        let raw = "35692:realmultiinstance.exe,4242:robloxplayerbeta.exe,9000:robloxplayerbeta.exe,7:vantamanager.exe";
+        assert_eq!(
+            foreign_holders(raw, &tracked, 7),
+            ["35692:realmultiinstance.exe", "9000:robloxplayerbeta.exe"]
+        );
+        assert!(foreign_holders("", &tracked, 7).is_empty());
+        assert!(foreign_holders("7:vantamanager.exe,4242:robloxplayerbeta.exe", &tracked, 7).is_empty());
+        assert_eq!(
+            foreign_holders("9:other.exe,9:other.exe", &tracked, 7),
+            ["9:other.exe"],
+            "listed once, no matter how many handles it holds"
+        );
+        assert!(foreign_holders("junk,:5", &tracked, 7).is_empty());
     }
 
     #[test]

@@ -47,7 +47,7 @@ pub use process::{
     set_roblox_volume, system_tool, trim_account_memory, trim_roblox_memory,
 };
 pub(crate) use process::{no_window_std, taskkill};
-pub use watch::POLL_INTERVAL;
+pub(crate) use watch::watch_command;
 
 use serde_json::Value;
 use tauri::{AppHandle, Emitter};

@@ -45,7 +45,19 @@ pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
         return;
     }
     state.holder_warn_ms.store(now, Ordering::Relaxed);
-    let holders = super::process::foreign_singleton_holders(app, state).await;
+    let Some(holders) = super::process::foreign_singleton_holders(app, state).await else {
+        // No helper means no handle table to read, so the holder cannot be
+        // named. Another Vanta Manager owning the helper is the usual reason;
+        // telling the user to close Roblox windows then points at the wrong
+        // thing.
+        let msg = if helper::another_helper_running() {
+            "Could not take Roblox's single-instance lock: another Vanta Manager instance holds the native helper. Close it and restart this one."
+        } else {
+            "Could not take Roblox's single-instance lock and the native helper is not running, so there is no way to tell what holds it. Restart Vanta Manager and try again."
+        };
+        emit_log(app, "warn", "launch", msg, None);
+        return;
+    };
     if holders.is_empty() {
         emit_log(
             app,
@@ -61,12 +73,29 @@ pub(super) async fn ensure_singleton_held(app: &AppHandle, state: &AppState) {
         "warn",
         "launch",
         &format!(
-            "Could not take Roblox's single-instance lock; {} still hold it: {}. New instances will close themselves unless you close those first.",
+            "Could not take Roblox's single-instance lock; {} still hold it: {}. {}",
             holders.len(),
-            holders.join(", ")
+            holders.join(", "),
+            if holders.iter().any(|h| is_multi_instance_tool(h)) {
+                // Held by a peer rather than by a client this app can clear the
+                // name from, so re-holding will not fix it either.
+                "One of those is a program that defeats the same check, and the lock has a single owner - this app can take the name back from a Roblox client, not from that. Close the other tool, or turn Multi-instance off here and let it do the job."
+            } else {
+                "New instances will close themselves unless you close those first."
+            }
         ),
         None,
     );
+}
+
+/// Whether a `pid:image.exe` holder entry looks like a program whose job is
+/// Roblox multi-instance, so the warning can say why retrying cannot help:
+/// `MutexHolder.Acquire` can only take the name back by closing the handle of a
+/// `robloxplayerbeta.exe`, and such a tool is not one. The image name changes
+/// the wording only - every holder is listed whatever it is called.
+fn is_multi_instance_tool(entry: &str) -> bool {
+    let image = entry.rsplit(':').next().unwrap_or("").to_ascii_lowercase();
+    image.contains("multiinstance") || image.contains("multi_instance") || image.contains("multi-inst")
 }
 
 // ---- shared sign-in file ----
@@ -235,4 +264,17 @@ pub fn stop_antiafk(state: &AppState) {
         let st = app.state::<AppState>();
         let _ = helper::call(&app, &st, "antiafk|0", DEFAULT_TIMEOUT).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rival_multi_instance_tool_changes_the_advice_not_the_list() {
+        assert!(is_multi_instance_tool("35692:realmultiinstance.exe"));
+        assert!(is_multi_instance_tool("9:Some_Multi-Instance.exe"));
+        assert!(!is_multi_instance_tool("4242:robloxplayerbeta.exe"));
+        assert!(!is_multi_instance_tool("no-colon-entry"));
+    }
 }

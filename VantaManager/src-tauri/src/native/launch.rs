@@ -7,7 +7,7 @@ use crate::storage::{self, account_id as id_of, AccountInfo};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -160,6 +160,30 @@ async fn wait_or_cancelled(delay: Duration, cancel: &AtomicBool) -> bool {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     cancel.load(Ordering::SeqCst)
+}
+
+/// Inserts a freshly spawned client into account_pids and, under the same
+/// lock, decides whether it may stay. Kill All, Stop and Remove all raise the
+/// cancel flag first and only then touch account_pids, so only two orders are
+/// possible: either this sees the flag and returns false (the caller kills
+/// the client it just started), or their snapshot or removal runs after the
+/// insert and sees the pid. Checking the flag before inserting left a gap
+/// where the kill consumed the flag, missed the pid, and a client nothing
+/// tracked appeared on screen seconds later.
+fn track_spawned(
+    account_pids: &Mutex<HashMap<String, u32>>,
+    account_id: &str,
+    pid: u32,
+    cancel: &AtomicBool,
+) -> bool {
+    let mut pids = account_pids.lock().unwrap_or_else(|e| e.into_inner());
+    pids.insert(account_id.to_string(), pid);
+    if cancel.load(Ordering::SeqCst) {
+        pids.remove(account_id);
+        false
+    } else {
+        true
+    }
 }
 
 /// Brings back an instance that closed by itself, retrying through an outage.
@@ -514,7 +538,11 @@ async fn do_launch(
                 Some(json!({ "accountId": account_id })),
             );
         }
-        tokio::time::sleep(Duration::from_millis(wait as u64)).await;
+        // Up to 300s from Settings, so it has to notice a Kill or Stop the
+        // way the auto-relaunch wait does instead of sleeping right through it.
+        if wait_or_cancelled(Duration::from_millis(wait as u64), cancel).await {
+            return cancelled_result();
+        }
     }
     if cancelled() {
         return cancelled_result();
@@ -613,8 +641,13 @@ async fn do_launch(
         // unexplained "closed unexpectedly" for the second account.
         // The client reads its FPS cap once, at startup; a client that
         // exited moments ago may have just written its own value over it.
-        if let Err(e) = crate::fps::enforce() {
-            eprintln!("[fps] before launch: {e}");
+        // The file lock and the read/write block; the FPS guard runs this
+        // same call through spawn_blocking. Inline here it stalled every
+        // other task on the runtime, the watcher and helper replies included.
+        match tokio::task::spawn_blocking(crate::fps::enforce).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("[fps] before launch: {e}"),
+            Err(e) => eprintln!("[fps] before launch: {e}"),
         }
         let scan = std::time::Instant::now();
         close_singleton_handles(app, state).await;
@@ -645,8 +678,11 @@ async fn do_launch(
     };
     // A cancel that arrived during the spawn itself: the process exists but
     // the user already asked for it not to, so take it straight back down
-    // rather than leave an instance nothing tracks.
-    if cancelled() {
+    // rather than leave an instance nothing tracks. The flag is checked as
+    // part of the insert (track_spawned): a Kill or Stop landing right now
+    // either raised it before that check, and the client is killed here, or
+    // its snapshot of account_pids comes after the insert and kills it there.
+    if !track_spawned(&state.account_pids, account_id, pid, cancel) {
         super::process::taskkill(
             &[String::from("/PID"), pid.to_string()],
             Duration::from_secs(4),
@@ -656,11 +692,6 @@ async fn do_launch(
         daemon::release_sign_in_if_idle(app, state).await;
         return cancelled_result();
     }
-    state
-        .account_pids
-        .lock()
-        .unwrap()
-        .insert(account_id.to_string(), pid);
     // Puts the shared values back once this client has read its own, and
     // shrinks or minimizes its window if the account is set to.
     super::profile::after_spawn(app, &profile, Some(pid));
@@ -831,5 +862,47 @@ mod tests {
         let play = roblox_uri("T", Some("https://x/?a=1&b=2"));
         assert!(play.contains("+placelauncherurl:https%3A%2F%2Fx%2F%3Fa%3D1%26b%3D2+"));
         assert!(play.ends_with("+channel:+LaunchExp:InApp"));
+    }
+
+    #[test]
+    fn a_cancelled_spawn_is_not_left_tracked() {
+        let pids: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::new());
+        let running = AtomicBool::new(false);
+        assert!(track_spawned(&pids, "acc", 10, &running));
+        assert_eq!(pids.lock().unwrap().get("acc"), Some(&10));
+
+        let cancelled = AtomicBool::new(true);
+        assert!(!track_spawned(&pids, "other", 11, &cancelled));
+        assert!(!pids.lock().unwrap().contains_key("other"));
+    }
+
+    #[test]
+    fn a_spawn_racing_a_kill_is_either_killed_or_in_the_snapshot() {
+        use std::sync::Barrier;
+        // Kill All raises the flag first and only then snapshots account_pids;
+        // track_spawned inserts and re-checks the flag under the map lock. So
+        // the launch keeps the pid if and only if the snapshot sees it: a
+        // client is never both left alive and missed by the kill.
+        for _ in 0..200 {
+            let pids: Mutex<HashMap<String, u32>> = Mutex::new(HashMap::new());
+            let cancel = AtomicBool::new(false);
+            let gate = Barrier::new(2);
+            let (kept, seen) = std::thread::scope(|s| {
+                let launcher = s.spawn(|| {
+                    let _ = gate.wait();
+                    track_spawned(&pids, "acc", 4242, &cancel)
+                });
+                let _ = gate.wait();
+                cancel.store(true, Ordering::SeqCst);
+                let seen = pids.lock().unwrap().contains_key("acc");
+                (launcher.join().unwrap(), seen)
+            });
+            assert_eq!(kept, seen, "kept={kept} seen={seen}");
+            if kept {
+                assert_eq!(pids.lock().unwrap().get("acc"), Some(&4242));
+            } else {
+                assert!(!pids.lock().unwrap().contains_key("acc"));
+            }
+        }
     }
 }

@@ -39,7 +39,7 @@ const SPAWN_RETRY_BACKOFF_MS: i64 = 10_000;
 /// would otherwise repeat forever. Opening the name is cheap and creates
 /// nothing, so this never disturbs the incumbent.
 #[cfg(windows)]
-fn another_helper_running() -> bool {
+pub(crate) fn another_helper_running() -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_ACCESS_RIGHTS};
@@ -58,7 +58,7 @@ fn another_helper_running() -> bool {
 }
 
 #[cfg(not(windows))]
-fn another_helper_running() -> bool {
+pub(crate) fn another_helper_running() -> bool {
     false
 }
 
@@ -442,7 +442,11 @@ async fn reapply_state(state: &AppState, helper: &Arc<Helper>) {
     }
     let watching = !state.watched_accounts.lock().unwrap().is_empty();
     if watching {
-        let cmd = format!("watch|{}", crate::native::POLL_INTERVAL.as_millis());
+        // The same request watch.rs arms the watcher with. Sending
+        // POLL_INTERVAL (300ms) here made every restarted helper re-read the
+        // whole process list ~7x more often than the normal path, for the
+        // rest of the session.
+        let cmd = crate::native::watch_command();
         let _ = helper.request(&cmd, DEFAULT_TIMEOUT).await;
         if crate::settings::get_bool("protectSignIn", true)
             && crate::settings::get_bool("multiInstance", true)

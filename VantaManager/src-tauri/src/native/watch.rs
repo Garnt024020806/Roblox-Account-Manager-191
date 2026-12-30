@@ -52,13 +52,20 @@ pub(super) fn stop_watch_poll_if_idle(state: &AppState) {
     }
 }
 
+/// The helper request that arms its PID watcher at the rescan rate. Sent on
+/// the normal path here and by helper.rs's reapply_state after a helper
+/// restart, so the two cannot drift apart on the interval again.
+pub(crate) fn watch_command() -> String {
+    format!("watch|{}", PID_RESCAN.as_millis())
+}
+
 // Turns on the helper's PID broadcast thread; it pushes "E|PIDS|..." events
 // which helper.rs drops straight into watch_pid_cache. Idempotent; asking
 // twice just re-arms the same thread inside the same process.
 async fn ensure_pid_watcher(app: &AppHandle, state: &AppState) {
     // The helper waits on the Roblox processes themselves and reports an exit
     // the moment it happens; this is only how often it looks for new ones.
-    let cmd = format!("watch|{}", PID_RESCAN.as_millis());
+    let cmd = watch_command();
     let _ = crate::helper::call(app, state, &cmd, crate::helper::DEFAULT_TIMEOUT).await;
 }
 
@@ -261,4 +268,18 @@ fn maybe_auto_relaunch(app: &AppHandle, state: &AppState, account_id: &str, info
         // stops a relaunch that hasn't spawned yet).
         super::launch::relaunch_with_retry(&app, &st, &account_id, &name, &cookie, &target).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pid_watcher_is_armed_at_the_rescan_interval() {
+        // A restarted helper is re-armed with this same command. Sending
+        // POLL_INTERVAL (300ms) instead made it re-read the whole process
+        // list ~7x more often than the normal path, permanently.
+        assert_eq!(watch_command(), "watch|2000");
+        assert_ne!(watch_command(), format!("watch|{}", POLL_INTERVAL.as_millis()));
+    }
 }

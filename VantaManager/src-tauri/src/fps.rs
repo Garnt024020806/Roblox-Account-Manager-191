@@ -215,13 +215,22 @@ static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn apply(value: i64) -> Result<bool, String> {
     let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(apply_locked(value)?.is_some())
+}
+
+/// The read, compare and write of `apply`, with FILE_LOCK already held.
+/// Returns the cap the file held before (None when it already had exactly
+/// `value`), so a caller reporting what it replaced reports the same read
+/// that was actually overwritten.
+fn apply_locked(value: i64) -> Result<Option<Option<i64>>, String> {
     let (p, xml) = read_file()?;
-    if read_cap_from(&xml) == Some(value) && CAP_RE.find_iter(&xml).count() == 1 {
-        return Ok(false);
+    let was = read_cap_from(&xml);
+    if was == Some(value) && CAP_RE.find_iter(&xml).count() == 1 {
+        return Ok(None);
     }
     let new_xml = set_cap_in(&xml, value)?;
     write_file(&p, &new_xml)?;
-    Ok(true)
+    Ok(Some(was))
 }
 
 /// Sets the cap and remembers it as the one to defend.
@@ -301,13 +310,11 @@ pub fn enforce() -> Result<Option<(Option<i64>, i64)>, String> {
     let Some(value) = wanted() else {
         return Ok(None);
     };
-    let (_, xml) = read_file()?;
-    let was = read_cap_from(&xml);
-    if apply(value)? {
-        Ok(Some((was, value)))
-    } else {
-        Ok(None)
-    }
+    // One locked read for the compare, the write and the reported "was": the
+    // old read-then-apply pair could log a value that another write had
+    // already replaced before apply re-read the file.
+    let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(apply_locked(value)?.map(|was| (was, value)))
 }
 
 /// Watches the file (by mtime and size, so an unchanged file is never read)
