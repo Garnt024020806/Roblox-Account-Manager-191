@@ -293,7 +293,12 @@ pub async fn accounts_export_cookies(app: AppHandle, ids: Vec<String>, format: S
 
 fn export_cookies(state: &AppState, ids: &[String], format: &str) -> Value {
     let list = storage::load_accounts(state);
-    let mut rows: Vec<(String, String)> = Vec::new();
+    // (card name, real username, cookie, password). The card name is only for
+    // the skip list; a login line has to carry the real username, because the
+    // card may be showing a nickname the user typed.
+    let want_logins = format == "logins";
+    let passwords = if want_logins { history_passwords(state) } else { std::collections::HashMap::new() };
+    let mut rows: Vec<(String, String, String, String)> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
     for id in ids {
         let Some(a) = list.iter().find(|a| account_id(a) == Some(id.as_str())) else {
@@ -302,32 +307,57 @@ fn export_cookies(state: &AppState, ids: &[String], format: &str) -> Value {
         };
         let info = storage::AccountInfo::from_value(a);
         let name = info.display(id).to_owned();
+        let user = info.username.unwrap_or_default().trim().to_owned();
+        let mut cookie = info.cookie.trim().to_owned();
         if a.get("_cookieInvalid").and_then(Value::as_bool) == Some(true) {
-            skipped.push(json!({ "username": name, "reason": "cookie unreadable under the current key" }));
+            if !want_logins {
+                skipped.push(json!({ "username": name, "reason": "cookie unreadable under the current key" }));
+                continue;
+            }
+            // A saved password still makes a usable login line, so drop the
+            // unreadable cookie rather than the whole account.
+            cookie.clear();
+        }
+        let password = passwords.get(&user.to_lowercase()).cloned().unwrap_or_default();
+        if cookie.is_empty() && password.is_empty() {
+            skipped.push(json!({
+                "username": name,
+                "reason": if want_logins { "no cookie and no saved password" } else { "no cookie saved" }
+            }));
             continue;
         }
-        if info.cookie.trim().is_empty() {
-            skipped.push(json!({ "username": name, "reason": "no cookie saved" }));
-            continue;
-        }
-        rows.push((name, info.cookie.trim().to_owned()));
+        rows.push((name, user, cookie, password));
     }
     if rows.is_empty() {
         return json!({ "ok": false, "exported": 0, "skipped": skipped,
-            "error": "None of the selected accounts had a readable cookie, so no file was written." });
+            "error": if want_logins {
+                "None of the selected accounts had a cookie or a saved password, so no file was written."
+            } else {
+                "None of the selected accounts had a readable cookie, so no file was written."
+            } });
     }
 
-    let cookies: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
-    let body = cookie_body(&cookies, format, chrono::Utc::now().timestamp());
+    let body = if want_logins {
+        rows.iter()
+            .map(|(_, u, c, p)| login_line(u, c, p))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    } else {
+        let cookies: Vec<&str> = rows.iter().map(|(_, _, c, _)| c.as_str()).collect();
+        cookie_body(&cookies, format, chrono::Utc::now().timestamp())
+    };
 
     // Timestamped so a second export never overwrites the first, and so the
-    // user can delete the old ones on their own schedule.
+    // user can delete the old ones on their own schedule. Named for what is in
+    // it: a file of logins called "cookies" gets opened looking for cookies.
+    let stem = if want_logins { "logins" } else { "cookies" };
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let dir = crate::paths::app_data_dir();
-    let mut path = dir.join(format!("cookies-{stamp}.txt"));
+    let mut path = dir.join(format!("{stem}-{stamp}.txt"));
     let mut n = 2;
     while path.exists() {
-        path = dir.join(format!("cookies-{stamp}-{n}.txt"));
+        path = dir.join(format!("{stem}-{stamp}-{n}.txt"));
         n += 1;
     }
     // Created empty with its final permissions first: writing and then
@@ -340,7 +370,11 @@ fn export_cookies(state: &AppState, ids: &[String], format: &str) -> Value {
             &state.app_handle,
             "warn",
             "cookie",
-            &format!("Cookies exported to {} without owner-only permissions: {e}", path.display()),
+            &format!(
+                "{} exported to {} without owner-only permissions: {e}",
+                if want_logins { "Logins" } else { "Cookies" },
+                path.display()
+            ),
             None,
         );
     }
@@ -352,7 +386,7 @@ fn export_cookies(state: &AppState, ids: &[String], format: &str) -> Value {
         "ok": true,
         "path": path.to_string_lossy(),
         "exported": rows.len(),
-        "names": rows.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "names": rows.iter().map(|(n, _, _, _)| n.clone()).collect::<Vec<_>>(),
         "skipped": skipped,
     })
 }
@@ -388,6 +422,38 @@ fn cookie_body(cookies: &[&str], format: &str, now_unix: i64) -> String {
         s.push_str(&format!(".roblox.com\tTRUE\t/\tTRUE\t{expiry}\t.ROBLOSECURITY\t{cookie}\n"));
     }
     s
+}
+
+/// One line of the login-list export, in the shape Add account > Paste a list
+/// reads back: `username:password:cookie`, `username:password`, or
+/// `username:cookie` - whichever of the two secrets this PC actually has.
+fn login_line(username: &str, cookie: &str, password: &str) -> String {
+    let mut line = username.to_owned();
+    if !password.is_empty() {
+        line.push(':');
+        line.push_str(password);
+    }
+    if !cookie.is_empty() {
+        line.push(':');
+        line.push_str(cookie);
+    }
+    line
+}
+
+/// Passwords this PC still holds for generated accounts, by lowercase username.
+/// An entry the current key cannot open is left out rather than written out as
+/// its sealed text, which would look like a password in the file and not be one.
+fn history_passwords(state: &AppState) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    for entry in storage::GENHISTORY.read(state) {
+        let user = entry.get("username").and_then(Value::as_str).unwrap_or("").trim();
+        let pw = entry.get("password").and_then(Value::as_str).unwrap_or("");
+        if user.is_empty() || pw.is_empty() || crate::encryption::is_encrypted(pw) {
+            continue;
+        }
+        out.entry(user.to_lowercase()).or_insert_with(|| pw.to_owned());
+    }
+    out
 }
 
 /// The current Windows user's SID, as the decimal string SDDL wants.
@@ -1657,8 +1723,20 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_account_is_not_reported_as_a_bare_uuid() {
-        let row = missing_cookie_row("3f2a91b4-3d6e-4c1a-9a70-0d5b8e2f1c44");
+    fn a_login_line_carries_whatever_this_pc_has() {
+        assert_eq!(login_line("lion007991", "COOKIE", "pw"), "lion007991:pw:COOKIE");
+        assert_eq!(login_line("lion007991", "", "pw"), "lion007991:pw");
+        assert_eq!(login_line("lion007991", "COOKIE", ""), "lion007991:COOKIE");
+        // The cookie's own colons stay in the value: the import reads the cookie
+        // from the tail of the line, so the round trip survives them.
+        assert_eq!(
+            login_line("u", "_|WARNING:-DO-NOT-SHARE-THIS", "p"),
+            "u:p:_|WARNING:-DO-NOT-SHARE-THIS"
+        );
+    }
+
+    #[test]
+    fn a_deleted_account_is_not_reported_as_a_bare_uuid() {        let row = missing_cookie_row("3f2a91b4-3d6e-4c1a-9a70-0d5b8e2f1c44");
         assert_eq!(row["username"], "3f2a91b4…");
         assert_eq!(row["reason"], "account deleted from Vanta Manager");
     }

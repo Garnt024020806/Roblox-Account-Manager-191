@@ -898,8 +898,11 @@ button:not(:disabled):active,.btn:not(:disabled):active,.tb-btn:active,.nav-add:
 
 /* ---- popups ---- */
 .modal .field input,.modal .sr-input,.modal textarea{background:var(--s1)}
-.login-tabs{width:fit-content;max-width:100%;margin-bottom:18px}
-.login-tabs button{white-space:nowrap}
+.login-tabs{width:fit-content;max-width:100%;margin-bottom:18px;flex-wrap:wrap}
+/* Tighter than the shared 13px so all four choices fit one row at the default
+   text size; below, the row wraps instead of clipping the last label - the pill
+   follows because syncSeg reads offsetTop as well as offsetLeft. */
+.login-tabs button{white-space:nowrap;padding:6px 9px}
 .login-lead{font-size:var(--fs-md);line-height:1.5;color:var(--t1);margin-bottom:16px}
 .login-lead code{font-family:'JetBrains Mono',monospace;font-size:var(--fs-sm);background:var(--s3);padding:2px 6px;border-radius:var(--r-xs)}
 .btn.login-cta,.modal-actions .btn.login-cta{width:100%;height:52px;padding:0 20px;font-size:var(--fs-lg);gap:9px}

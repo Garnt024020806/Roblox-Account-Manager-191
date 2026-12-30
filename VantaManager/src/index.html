@@ -967,10 +967,11 @@ window.DEFAULT_THEME = 'dark';
     <div id="xp-ask">
       <div class="modal-sub" id="xp-sub"></div>
       <div class="xp-opts">
-        <label class="xp-opt"><input type="radio" name="xp-format" value="cookies" checked/><span><b>Cookie per line</b><i>Nothing else in the file, so it pastes straight back into Add account.</i></span></label>
-        <label class="xp-opt"><input type="radio" name="xp-format" value="netscape"/><span><b>cookies.txt</b><i>Netscape rows for .roblox.com, for tools that import that shape.</i></span></label>
+        <label class="xp-opt"><input type="radio" name="xp-format" value="cookies" checked onchange="xpHint()"/><span><b>Cookie per line</b><i>Nothing else in the file, so it pastes straight back into Add account.</i></span></label>
+        <label class="xp-opt"><input type="radio" name="xp-format" value="netscape" onchange="xpHint()"/><span><b>cookies.txt</b><i>Netscape rows for .roblox.com, for tools that import that shape.</i></span></label>
+        <label class="xp-opt"><input type="radio" name="xp-format" value="logins" onchange="xpHint()"/><span><b>Login list</b><i><code>username:password:cookie</code> - the shape Add account &gt; Paste a list reads back. A password is included only for accounts this PC generated and can still open, so those lines read <code>username:cookie</code>.</i></span></label>
       </div>
-      <div class="xp-path">Saves as <code>cookies-&lt;time&gt;.txt</code> in<br/><code id="xp-dir">…</code></div>
+      <div class="xp-path">Saves as <code id="xp-stem">cookies-&lt;time&gt;.txt</code> in<br/><code id="xp-dir">…</code></div>
       <div class="xp-warn"><span class="material-icons-round">warning_amber</span><span>Plain text, saved with owner-only permissions so other accounts on this PC cannot read it - anything running as your Windows user still can, and it stays on disk after the app closes. Deleting it is on you.</span></div>
       <div class="mst hidden" id="xp-status"></div>
       <div class="modal-actions">
@@ -1082,7 +1083,7 @@ window.DEFAULT_THEME = 'dark';
 </div>
 <!-- login modal -->
 <div class="overlay" id="m-login" data-backdrop-close="true">
-  <div class="modal" onclick="event.stopPropagation()" style="width:440px">
+  <div class="modal" onclick="event.stopPropagation()" style="width:500px">
     <button class="modal-x" onclick="cancelLogin()" aria-label="Close">&times;</button>
     <div class="modal-title">Add an account</div>
     <div class="modal-sub">Cookies are encrypted and stay on this PC.</div>
@@ -1090,6 +1091,7 @@ window.DEFAULT_THEME = 'dark';
       <button data-panel="choose" onclick="backToChoose()">Sign in with Roblox</button>
       <button data-panel="creds" onclick="showCredsPanel()">Password</button>
       <button data-panel="cookie" onclick="showCookiePanel()">Paste a cookie</button>
+      <button data-panel="list" onclick="showListPanel()">Paste a list</button>
     </div>
     <div id="login-panel-choose">
       <p class="login-lead">A Roblox window opens. Passkeys and 2-step verification work there.</p>
@@ -1129,14 +1131,29 @@ window.DEFAULT_THEME = 'dark';
       </div>
       <div style="font-size:var(--fs-xs);color:var(--t3)">F12 → Application → Cookies → roblox.com → .ROBLOSECURITY</div>
     </div>
+    <!-- Step 2d: a pasted username:password[:cookie] list -->
+    <div id="login-panel-list" style="display:none">
+      <p class="login-lead">One account per line: <code>username:password</code>, or <code>username:password:cookie</code> when the list carries one too. Each line signs in on Roblox in turn, so a long list takes a while; passwords are not saved.</p>
+      <div class="field" style="margin-bottom:4px">
+        <textarea id="login-list-input" rows="6" spellcheck="false" autocomplete="off"
+          placeholder="BEESWARM_498765320:hunter2&#10;lion007991:hunter2:_|WARNING:-DO-NOT-SHARE-THIS..."
+          aria-label="One username and password per line, cookie optional"
+          style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);word-break:break-all;resize:vertical"></textarea>
+      </div>
+      <div style="font-size:var(--fs-xs);color:var(--t3)">A password containing a colon is fine - the cookie is read from the end of the line.</div>
+    </div>
     <div class="mst hidden" id="login-status"></div>
     <div class="modal-actions">
       <button class="btn btn-ghost login-cta" id="btn-login-cancel" style="display:none" onclick="cancelLogin()">Cancel</button>
+      <button class="btn btn-ghost login-cta" id="btn-list-stop" style="display:none" onclick="stopCredList()">Stop</button>
       <button class="btn btn-primary login-cta" id="btn-cookie-add" style="display:none" onclick="addByCookie()">
         <span class="material-icons-round" style="font-size:15px">check</span>Add Account
       </button>
       <button class="btn btn-primary login-cta" id="btn-creds-add" style="display:none" onclick="addByCreds()">
         <span class="material-icons-round" style="font-size:15px">login</span>Sign In
+      </button>
+      <button class="btn btn-primary login-cta" id="btn-list-add" style="display:none" onclick="addCredList()">
+        <span class="material-icons-round" style="font-size:15px">login</span>Add All
       </button>
     </div>
   </div>

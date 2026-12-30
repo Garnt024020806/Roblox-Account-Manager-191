@@ -1931,6 +1931,14 @@ async function applyBulkPerf() {
 
 let _xpPath = '';
 
+// The file is named for what is inside it - a file of logins called "cookies"
+// gets opened looking for cookies - so the hint follows the chosen format.
+function xpHint() {
+  const f = document.querySelector('input[name="xp-format"]:checked')?.value || 'cookies';
+  const el = document.getElementById('xp-stem');
+  if (el) el.textContent = (f === 'logins' ? 'logins-' : 'cookies-') + '<time>.txt';
+}
+
 async function askExportCookies() {
   const list = selVisible();
   if (!list.length) { toast('Select some accounts first', 'err'); return; }
@@ -1938,6 +1946,7 @@ async function askExportCookies() {
   try { info = await api.dataInfo(); } catch {}
   const dir = document.getElementById('xp-dir');
   if (dir) dir.textContent = info?.current || 'the Vanta Manager data folder';
+  xpHint();
   const sub = document.getElementById('xp-sub');
   if (sub) sub.textContent = `This writes the saved .ROBLOSECURITY cookie of ${list.length} account${list.length === 1 ? '' : 's'} into one plain-text file.`;
   document.getElementById('xp-ask').style.display = '';
@@ -2777,11 +2786,15 @@ document.addEventListener('mouseout', e => {
 window.addEventListener('scroll', hideAvTip, true);
 
 function _showPanel(panel) {
-  ['choose','cookie','browser','creds'].forEach(p => {
+  ['choose','cookie','browser','creds','list'].forEach(p => {
     document.getElementById('login-panel-' + p).style.display = p === panel ? '' : 'none';
   });
   document.getElementById('btn-cookie-add').style.display = panel === 'cookie' ? '' : 'none';
   document.getElementById('btn-creds-add').style.display = panel === 'creds' ? '' : 'none';
+  document.getElementById('btn-list-add').style.display = panel === 'list' ? '' : 'none';
+  // The stop belongs to a run, not to the panel: it has to stay reachable after
+  // the user closes and reopens the dialog mid-list.
+  document.getElementById('btn-list-stop').style.display = panel === 'list' && _listRun ? '' : 'none';
   document.getElementById('btn-login-cancel').style.display = panel === 'browser' ? '' : 'none';
   const tabs = document.getElementById('login-tabs');
   tabs.style.display = panel === 'browser' ? 'none' : '';
@@ -2794,6 +2807,7 @@ function openLogin() {
   document.getElementById('cookie-input').value = '';
   document.getElementById('creds-username').value = '';
   document.getElementById('creds-password').value = '';
+  if (!_listRun) document.getElementById('login-list-input').value = '';
   _showPanel('choose');
   openModal('m-login');
 }
@@ -2956,6 +2970,154 @@ async function addManyCookies(cookies) {
   setStatus('login-status', 'ok', '<span class="material-icons-round">check_circle</span>Added ' + added +
     (failed.length ? ' · ' + failed.length + ' skipped (see Logs)' : ''));
   setTimeout(() => closeModal('m-login'), 1500);
+}
+
+// ── Pasted username:password[:cookie] list ──────────────────────────────────
+// The credential twin of pasting cookies, for the case where what was handed
+// over is a list of logins. Unlike cookies this cannot run three at a time:
+// open_login_with_credentials cancels any attempt still running, so two at once
+// would close each other's sign-in window. One line at a time, with a gap,
+// because every line is a real sign-in against Roblox rather than one cheap
+// validation call.
+const LIST_GAP_MS = 2000, LIST_FAIL_STOP = 3;
+const COOKIE_MARK = '_|WARNING:';
+let _listRun = null;
+
+/// Whether a tail of a pasted line is a .ROBLOSECURITY value rather than a
+/// password. The warning prefix is the sure sign; short of that only something
+/// far too long to be a password counts, so a colon inside a password survives.
+function looksLikeCookie(s) {
+  const v = normalizeCookie(s);
+  return v.startsWith('_|') || v.length >= 100;
+}
+
+/// Pure: splits pasted text into attempts. The username is what comes before the
+/// first colon, the cookie is whatever tail of the line is one, and the password
+/// is the middle - so a password containing a colon is not cut short, and the
+/// cookie's own colons are not mistaken for field separators. Repeats inside the
+/// paste are dropped, and rejects come back with the reason so the count never
+/// hides a line the user thought was going in.
+function parseCredList(text) {
+  const ok = [], bad = [];
+  const seen = new Set();
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let head = line, cookie = '';
+    const mark = line.indexOf(COOKIE_MARK);
+    if (mark > 0) {
+      head = line.slice(0, mark).replace(/:\s*$/, '');
+      cookie = line.slice(mark);
+    } else {
+      const last = line.lastIndexOf(':');
+      if (last > 0 && looksLikeCookie(line.slice(last + 1))) {
+        head = line.slice(0, last);
+        cookie = line.slice(last + 1);
+      }
+    }
+    const at = head.indexOf(':');
+    const username = (at < 0 ? head : head.slice(0, at)).trim();
+    const password = (at < 0 ? '' : head.slice(at + 1)).trim();
+    if (!username) { bad.push([line.slice(0, 24), 'no username before the colon']); continue; }
+    if (!password && !cookie) { bad.push([line.slice(0, 24), 'needs a password, a cookie, or both']); continue; }
+    const key = username.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ok.push({ username, password, cookie: cookie ? normalizeCookie(cookie) : '' });
+  }
+  return { ok, bad };
+}
+
+function showListPanel() {
+  _showPanel('list');
+  setTimeout(() => document.getElementById('login-list-input').focus(), 50);
+}
+
+function stopCredList() {
+  if (!_listRun) return;
+  _listRun.stop = true;
+  // Cut the sign-in that is in flight rather than waiting for Roblox to answer.
+  if (api.cancelLogin) api.cancelLogin();
+  setStatus('login-status', 'load', '<div class="spin"></div>Stopping after this account…');
+}
+
+async function addCredList() {
+  if (_listRun) return;
+  const box = document.getElementById('login-list-input');
+  const { ok, bad } = parseCredList(box.value);
+  const known = new Set(accounts.map(a => String(a.username || '').toLowerCase()));
+  const fresh = ok.filter(x => !known.has(x.username.toLowerCase()));
+  const dupe = ok.length - fresh.length;
+  if (!fresh.length) {
+    setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>' + esc(
+      ok.length ? `Nothing new to add - ${dupe} already saved` + (bad.length ? `, ${bad.length} unreadable line(s)` : '')
+        : bad.length ? `Nothing usable - "${bad[0][0]}" ${bad[0][1]}`
+        : 'Paste one username:password per line'));
+    return;
+  }
+  const btn = document.getElementById('btn-list-add');
+  const stopBtn = document.getElementById('btn-list-stop');
+  _listRun = { stop: false };
+  btn.disabled = true;
+  if (stopBtn) stopBtn.style.display = '';
+  let added = 0, stoppedAt = -1;
+  const failed = [];
+  for (let i = 0; i < fresh.length; i++) {
+    if (_listRun.stop) { stoppedAt = i; break; }
+    btn.innerHTML = '<div class="spin"></div>' + added + ' added';
+    setStatus('login-status', 'load', '<div class="spin"></div>Signing in ' + (i + 1) + ' of ' + fresh.length
+      + ': ' + esc(fresh[i].username));
+    let a = null, why = null;
+    // Sign-in first, cookie only as the fallback - the same order as importing a
+    // generated account, because a session minted here outlives one handed over.
+    try { a = await _genImportAccount(fresh[i]); }
+    catch (e) { why = String(e && e.message ? e.message : e); }
+    if (a === null && !why) {
+      // The sign-in window was closed: the user backed out of it, or pressed
+      // Stop. Either way the rest of the list should not keep opening windows.
+      _listRun.stop = true;
+      stoppedAt = i;
+      break;
+    }
+    if (a && a.id) {
+      added++;
+      accounts.push(a);
+      logEntry('ok', 'cookie', `Added ${a.username || fresh[i].username} from a pasted login list`, { accountId: a.id });
+    } else {
+      failed.push(fresh[i].username + ': ' + String(why || 'could not save').slice(0, 90));
+      // Three in a row is not bad passwords any more - it is a captcha wall, a
+      // blocked IP, or the wrong list, and the rest only burns login attempts.
+      if (failed.length >= LIST_FAIL_STOP && i + 1 < fresh.length) {
+        _listRun.stop = true;
+        stoppedAt = i + 1;
+      }
+    }
+    if (!_listRun.stop && i + 1 < fresh.length) await new Promise(r => setTimeout(r, LIST_GAP_MS));
+  }
+  const stopped = _listRun.stop;
+  _listRun = null;
+  btn.disabled = false;
+  btn.innerHTML = '<span class="material-icons-round" style="font-size:15px">login</span>Add All';
+  if (stopBtn) stopBtn.style.display = 'none';
+  for (const f of failed) logEntry('warn', 'cookie', 'Pasted login failed: ' + f);
+  for (const [line, why] of bad) logEntry('warn', 'cookie', `Skipped an unreadable list line: ${line} - ${why}`);
+  // Whatever was not tried stays in the box, so a stopped list can be resumed by
+  // pressing the button again instead of being retyped.
+  box.value = stoppedAt >= 0
+    ? fresh.slice(stoppedAt).map(x => x.username + ':' + (x.password || '') + (x.cookie ? ':' + x.cookie : '')).join('\n')
+    : '';
+  render();
+  const bits = [added + ' added'];
+  if (failed.length) bits.push(failed.length + ' failed (see Logs)');
+  if (dupe) bits.push(dupe + ' already saved');
+  if (bad.length) bits.push(bad.length + ' unreadable line(s)');
+  if (stopped) bits.push('stopped');
+  const summary = bits.join(' · ');
+  logEntry(added ? 'info' : 'warn', 'cookie', 'Pasted login list: ' + summary);
+  setStatus('login-status', added && !failed.length ? 'ok' : added ? 'load' : 'err',
+    '<span class="material-icons-round">' + (added && !failed.length ? 'check_circle' : 'error_outline') + '</span>'
+    + esc(summary));
+  if (added && !failed.length && !stopped) setTimeout(() => closeModal('m-login'), 1500);
 }
 
 function cancelLogin() {
