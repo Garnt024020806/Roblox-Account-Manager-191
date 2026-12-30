@@ -1944,6 +1944,12 @@ async function askExportCookies() {
 
 async function runExportCookies() {
   const ids = selVisible().map(a => a.id);
+  const picked = new Set(ids);
+  const live = new Set(accounts.map(a => a.id));
+  // Only what is visible gets exported, so anything selected behind the search
+  // or filter has to be said out loud: a credential file that quietly holds 12
+  // of the 20 accounts the user counted looks like a complete one.
+  const hiddenSel = [..._sel].filter(id => live.has(id) && !picked.has(id)).length;
   const format = document.querySelector('input[name="xp-format"]:checked')?.value || 'cookies';
   const btn = document.getElementById('xp-go');
   if (btn) { btn.disabled = true; btn.textContent = 'Exporting…'; }
@@ -1952,6 +1958,8 @@ async function runExportCookies() {
   catch (e) { err = typeof e === 'string' ? e : (e?.message || String(e)); }
   if (btn) { btn.disabled = false; btn.textContent = 'Export'; }
   if (!res || !res.ok) {
+    // Nothing was written, so "Copy path" must not offer the previous export.
+    _xpPath = '';
     setStatus('xp-status', 'err', '<span class="material-icons-round">cancel</span><span>' + esc(err || (res && res.error) || 'Export failed') + '</span>');
     return;
   }
@@ -1962,10 +1970,16 @@ async function runExportCookies() {
   document.getElementById('xp-done-sub').textContent =
     `${res.exported} cookie${res.exported === 1 ? '' : 's'} written to the folder below.`;
   document.getElementById('xp-done-path').textContent = _xpPath || 'unknown path';
-  document.getElementById('xp-skips').innerHTML = skips.length
+  document.getElementById('xp-skips').innerHTML = (skips.length
     ? '<b>Skipped ' + skips.length + ':</b> ' + skips.map(s => esc(s.username + ' (' + s.reason + ')')).join(', ')
-    : '';
-  logEntry(skips.length ? 'warn' : 'ok', 'cookie', `Exported ${res.exported} cookie(s) to ${_xpPath}` + (skips.length ? `, skipped ${skips.length}` : ''), null);
+    : '') + (hiddenSel
+      ? (skips.length ? '<br>' : '') + '<b>Not exported:</b> ' + hiddenSel
+        + ' selected account' + (hiddenSel === 1 ? '' : 's') + ' hidden by your search or filter'
+      : '');
+  logEntry(skips.length || hiddenSel ? 'warn' : 'ok', 'cookie',
+    `Exported ${res.exported} cookie(s) to ${_xpPath}`
+    + (skips.length ? `, skipped ${skips.length}` : '')
+    + (hiddenSel ? `, ${hiddenSel} selected but filtered out` : ''), null);
 }
 
 function copyExportPath() {

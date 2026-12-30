@@ -269,16 +269,35 @@ pub fn accounts_reorder(state: State<AppState>, ids: Vec<String>) -> Result<bool
 /// matches what is sealed on disk, and so an account whose cookie failed to
 /// decrypt is reported instead of exported as a blank line.
 ///
-/// The caller confirms the destination first: whatever mode the store uses, the
-/// file itself is unprotected.
+/// The caller confirms the destination first. Whatever mode the store uses, the
+/// file holds live credentials, so it gets the narrowest permissions this app
+/// can give it (see `create_owner_only`) - anything running as this Windows user
+/// can still read it, and an administrator can still take it back.
+///
+/// Takes the app handle rather than `State`: an async command cannot hold a
+/// reference across its await without returning `Result`, and this reply is a
+/// plain object with `ok`/`error` in it.
 #[tauri::command]
-pub fn accounts_export_cookies(state: State<AppState>, ids: Vec<String>, format: String) -> Value {
-    let list = storage::load_accounts(&state);
+pub async fn accounts_export_cookies(app: AppHandle, ids: Vec<String>, format: String) -> Value {
+    // Re-reads the whole store and writes to a folder the user may have moved
+    // onto a USB stick or a sync root. As a plain command it ran on the main
+    // thread, so a slow drive froze the window until the file landed.
+    match tokio::task::spawn_blocking(move || export_cookies(&app.state::<AppState>(), &ids, &format))
+        .await
+    {
+        Ok(reply) => reply,
+        Err(e) => json!({ "ok": false, "exported": 0, "skipped": [],
+            "error": format!("The export never ran: {e}") }),
+    }
+}
+
+fn export_cookies(state: &AppState, ids: &[String], format: &str) -> Value {
+    let list = storage::load_accounts(state);
     let mut rows: Vec<(String, String)> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
-    for id in &ids {
+    for id in ids {
         let Some(a) = list.iter().find(|a| account_id(a) == Some(id.as_str())) else {
-            skipped.push(json!({ "username": id, "reason": "no longer saved" }));
+            skipped.push(missing_cookie_row(id));
             continue;
         };
         let info = storage::AccountInfo::from_value(a);
@@ -291,27 +310,15 @@ pub fn accounts_export_cookies(state: State<AppState>, ids: Vec<String>, format:
             skipped.push(json!({ "username": name, "reason": "no cookie saved" }));
             continue;
         }
-        rows.push((name, info.cookie));
+        rows.push((name, info.cookie.trim().to_owned()));
     }
     if rows.is_empty() {
         return json!({ "ok": false, "exported": 0, "skipped": skipped,
             "error": "None of the selected accounts had a readable cookie, so no file was written." });
     }
 
-    let body = if format == "netscape" {
-        let mut s = String::from(
-            "# Netscape HTTP Cookie File\n\
-             # .ROBLOSECURITY for every account listed, exported by Vanta Manager.\n\
-             # Session rows: they stay valid only as long as Roblox does not rotate the cookie.\n\
-             # Domain\tIncludeSubdomains\tPath\tSecure\tExpiry\tName\tValue\n",
-        );
-        for (_, cookie) in &rows {
-            s.push_str(&format!(".roblox.com\tTRUE\t/\tTRUE\t0\t.ROBLOSECURITY\t{}\n", cookie.trim()));
-        }
-        s
-    } else {
-        rows.iter().map(|(_, c)| c.trim()).collect::<Vec<_>>().join("\n") + "\n"
-    };
+    let cookies: Vec<&str> = rows.iter().map(|(_, c)| c.as_str()).collect();
+    let body = cookie_body(&cookies, format, chrono::Utc::now().timestamp());
 
     // Timestamped so a second export never overwrites the first, and so the
     // user can delete the old ones on their own schedule.
@@ -322,6 +329,20 @@ pub fn accounts_export_cookies(state: State<AppState>, ids: Vec<String>, format:
     while path.exists() {
         path = dir.join(format!("cookies-{stamp}-{n}.txt"));
         n += 1;
+    }
+    // Created empty with its final permissions first: writing and then
+    // tightening leaves a window in which the file has the folder's inherited
+    // access, which is exactly the case a data folder on a shared drive is.
+    if let Err(e) = create_owner_only(&path) {
+        // Not a reason to lose the export. The file still gets written, and the
+        // log says why it is more open than it should be.
+        emit_log(
+            &state.app_handle,
+            "warn",
+            "cookie",
+            &format!("Cookies exported to {} without owner-only permissions: {e}", path.display()),
+            None,
+        );
     }
     if let Err(e) = std::fs::write(&path, body) {
         return json!({ "ok": false, "exported": 0, "skipped": skipped,
@@ -334,6 +355,160 @@ pub fn accounts_export_cookies(state: State<AppState>, ids: Vec<String>, format:
         "names": rows.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "skipped": skipped,
     })
+}
+
+/// An id the store no longer has: the account was deleted after it was
+/// selected. The skip list is shown to the user, and a bare UUID there is
+/// something they cannot match to any card, so it is shortened and labelled.
+fn missing_cookie_row(id: &str) -> Value {
+    json!({
+        "username": format!("{}…", id.chars().take(8).collect::<String>()),
+        "reason": "account deleted from Vanta Manager",
+    })
+}
+
+/// How far ahead a Netscape row says the cookie dies. Nothing about the store
+/// knows Roblox's real expiry; this is a ceiling for tools that keep a copy.
+const COOKIE_ROW_DAYS: i64 = 365;
+
+/// The exported file's contents. `now_unix` is passed in so the expiry row can
+/// be checked without waiting a year.
+fn cookie_body(cookies: &[&str], format: &str, now_unix: i64) -> String {
+    if format != "netscape" {
+        return cookies.join("\n") + "\n";
+    }
+    let expiry = now_unix + COOKIE_ROW_DAYS * 86_400;
+    let mut s = String::from(
+        "# Netscape HTTP Cookie File\n\
+         # .ROBLOSECURITY for every account listed, exported by Vanta Manager.\n\
+         # Roblox rotates these long before the expiry below; it is a ceiling, not a promise.\n\
+         # Domain\tIncludeSubdomains\tPath\tSecure\tExpiry\tName\tValue\n",
+    );
+    for cookie in cookies {
+        s.push_str(&format!(".roblox.com\tTRUE\t/\tTRUE\t{expiry}\t.ROBLOSECURITY\t{cookie}\n"));
+    }
+    s
+}
+
+/// The current Windows user's SID, as the decimal string SDDL wants.
+#[cfg(windows)]
+fn current_user_sid() -> Result<String, String> {
+    use std::ffi::c_void;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
+            .map_err(|e| format!("could not read this process's token: {e}"))?;
+        // Ask for the size, then fill it. The first call is meant to fail with
+        // ERROR_INSUFFICIENT_BUFFER while still reporting how much is needed.
+        let mut needed = 0u32;
+        let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
+        if needed == 0 {
+            let _ = CloseHandle(token);
+            return Err("the token reported no user SID".to_string());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let filled = GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        filled.map_err(|e| format!("could not read the token's user: {e}"))?;
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut str_sid = PWSTR::null();
+        ConvertSidToStringSidW(tu.User.Sid, &mut str_sid)
+            .map_err(|e| format!("could not turn the SID into text: {e}"))?;
+        let sid = str_sid.to_string().map_err(|e| e.to_string());
+        // advapi32 allocated the string; LocalFree is the only way back.
+        let _ = LocalFree(HLOCAL(str_sid.as_ptr() as *mut c_void));
+        sid
+    }
+}
+
+/// Creates `path` as an empty file only this Windows user can touch, with
+/// nothing inherited from the folder it lands in.
+#[cfg(windows)]
+fn create_owner_only(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, LocalFree, FALSE, GENERIC_WRITE, HANDLE, HLOCAL,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, CREATE_ALWAYS,
+    };
+
+    // D:P = protected DACL, so the folder's entries are not inherited;
+    // A;;GA;;;<sid> = one allow entry, generic all, to this user.
+    //
+    // The SID is spelled out instead of using SDDL's "CO" (creator owner):
+    // that well-known SID is only substituted when an ACE is inherited into a
+    // child object, so a file created directly with `D:P(A;;GA;;;CO)` lists an
+    // owner nobody's token contains - the create succeeds and the very next
+    // open fails with ERROR_ACCESS_DENIED, taking the export with it.
+    let sddl = format!("D:P(A;;GA;;;{})", current_user_sid()?);
+    unsafe {
+        let sddl_wide = sddl
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>();
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: FALSE,
+        };
+        // Outlives the CreateFileW call: PCWSTR borrows the buffer, nothing copies it.
+        let wide = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect::<Vec<u16>>();
+        let handle = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_MODE(0),
+            Some(&attrs),
+            CREATE_ALWAYS,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            HANDLE::default(),
+        )
+        .map_err(|e| e.to_string());
+        // The descriptor was allocated by advapi32 and is ours to free, whether
+        // or not the file could be created with it.
+        let _ = LocalFree(HLOCAL(sd.0));
+        let handle = handle?;
+        let _ = CloseHandle(handle);
+    }
+    Ok(())
+}
+
+/// Nothing to do off Windows; the app is Windows-only and the store never
+/// reaches here elsewhere.
+#[cfg(not(windows))]
+fn create_owner_only(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 // ---- packages ----
@@ -1463,5 +1638,44 @@ mod tests {
         std::fs::write(target.join("accounts.json"), "[]").unwrap();
         copy_data_files(&cur, &target).unwrap();
         assert!(target.join("accounts.json").is_file());
+    }
+
+    #[test]
+    fn the_plain_export_is_only_the_cookies() {
+        let body = cookie_body(&["SEC_a", "SEC_b"], "cookies", 0);
+        assert_eq!(body, "SEC_a\nSEC_b\n");
+    }
+
+    #[test]
+    fn a_netscape_row_carries_an_expiry_a_tool_can_use() {
+        let body = cookie_body(&["SEC_a"], "netscape", 1_700_000_000);
+        let cols: Vec<&str> = body.lines().last().unwrap().split('\t').collect();
+        assert_eq!(cols, [".roblox.com", "TRUE", "/", "TRUE", "1731536000", ".ROBLOSECURITY", "SEC_a"]);
+        // 0 is a session row to some readers and an already-expired cookie to
+        // others, which quietly drops the account on import.
+        assert_ne!(cols[4], "0");
+    }
+
+    #[test]
+    fn a_deleted_account_is_not_reported_as_a_bare_uuid() {
+        let row = missing_cookie_row("3f2a91b4-3d6e-4c1a-9a70-0d5b8e2f1c44");
+        assert_eq!(row["username"], "3f2a91b4…");
+        assert_eq!(row["reason"], "account deleted from Vanta Manager");
+    }
+
+    // The descriptor is the one part of the export that cannot be checked by
+    // reading the file back, so at least prove the SID resolves, the descriptor
+    // applies to a real file, and we can still write and read that file. A
+    // descriptor that locks its own creator out passes no test but the one
+    // below, which is why the write and the read are both here.
+    #[cfg(windows)]
+    #[test]
+    fn an_owner_only_file_can_still_be_written() {
+        let sid = current_user_sid().expect("this process's user SID");
+        assert!(sid.starts_with("S-1-"), "not a SID: {sid}");
+        let p = tmp("owner-only").join("cookies-test.txt");
+        create_owner_only(&p).expect("owner-only descriptor on a temp file");
+        std::fs::write(&p, "SEC_test").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "SEC_test");
     }
 }
