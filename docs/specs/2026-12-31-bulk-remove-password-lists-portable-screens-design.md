@@ -1,7 +1,7 @@
 # Vanta Manager — bulk id removal, passwords in the lists, portable-only release, screen capture
 
 Date: 2026-12-31 · Target: source tree `Roblox-Account-Manager-191/VantaManager` · Basis: fork patch, not upstream PR
-Ships as: v1.2.14 · the oversized-screen re-shot below landed in v1.2.15
+Ships as: v1.2.14 · the oversized-screen re-shot landed in v1.2.15 · the window size fallback is the step after it
 
 ## Intent
 
@@ -89,8 +89,16 @@ are correct here because the helper already declares per-monitor-v2 awareness at
 158 KB PNG. A 4K desktop as PNG is comfortably past what Discord accepts, and Discord rejects an oversized
 attachment rather than shrinking it, so a too-big send is a silent dead message from the user's side. Whole
 screens open at q85 and step down a ladder (85/70/55/40/25, clamped 5–95 by the helper) until the image fits
-the message budget — see Known gaps; window shots stay PNG because `PrintWindow` output carries outlined text
-that JPEG smears.
+the message budget — see Known gaps.
+
+**Window shots: PNG first, JPEG only under pressure.** The same ladder now serves both paths (one
+`QUALITY_LADDER` constant), but a window starts as PNG because `PrintWindow` output is outlined ESP text over
+flat UI, which is exactly where PNG beats JPEG; converting it unconditionally would smear the thing the
+pictures are for. So the window is grabbed as PNG, and only if that is over `budget_per_image` does the JPEG
+ladder run. Measured on a real notepad window: 12,402 bytes of PNG against 45,015 at q85 — JPEG is 3.6x
+*bigger* there, because a blank client area is the best case PNG has — while the 1920x1080 grab in Known gaps
+has JPEG 6.6x smaller. PNG-first gets the right answer in both cases and costs one extra grab only when the
+window was genuinely too big.
 
 **"sent" counts windows, not attachments.** One account with three outlined spots produces three images and
 is still one window in the toast, which is the unit the user was thinking in when he pressed the button.
@@ -101,12 +109,19 @@ is still one window in the toast, which is the unit the user was thinking in whe
 `monitors` returns `x,y,w,h,primary` rows sorted by x then y, `screenbounds` the virtual desktop, `screencap`
 a base64 image of a rectangle. The rectangle is clamped against the virtual screen before capture, so a
 monitor unplugged between reading the geometry and taking the shot costs a black edge instead of failing the
-send; a zero-area rectangle and anything past 16384 px answer with a short error.
+send; a zero-area rectangle and anything past 16384 px answer with a short error. Encoding moved into one
+`ImageEncoder` (base64 + PNG/JPEG + the 5–95 quality clamp) shared by `DesktopCapture`, `WindowCapture` and
+`HandlePreview`, and `capture` grew the same `|jpg|<quality>` tail `screencap` has — on the fractional form
+only, since `capture` carries the pid at field 2 the tail sits at 7.
 
 `src-tauri/src/tracking.rs` — `Rect`/`Monitor`/`ScreenScope`/`Shot`, `screen_rects` picking the areas per
 scope, `desktop_geometry` shared by the info and send paths, `send_screen` and `send_windows`. When the helper
 answers nothing about the desktop, the union of the monitors is used. `parse_monitors` drops a malformed row
-rather than failing the whole reply.
+rather than failing the whole reply. `capture_window_shot` is the window half of the same idea: `capture_account_png`
+still answers in PNG (the preview needs it), and `planned_images` counts attachments rather than accounts so
+five outlined spots share the message like five images do. `capture_command` always sends fractions — proved
+against a live window that `capture|pid|0|0|1|1` returns byte-for-byte what `capture|pid` does, so the preview
+path could not regress.
 
 `src-tauri/src/commands.rs` — `accounts_add_many` (`:214`), `accounts_remove_many` (`:261`),
 `tracking_screen_info`, `tracking_send_screen` (`:1196`), `tracking_send_windows`. A failed screen send emits
@@ -122,13 +137,20 @@ Edit-modal password field (`:1255`), and the Screen card (`:428-458`).
 
 ## Verification
 
-- `cargo test`: **167 passed, 0 failed, 2 ignored** (v1.2.13 was 160). New tests cover the password sealing
-  round trip, the sealed-looking password, monitor row parsing with bad rows dropped, the three scopes picking
-  the right areas, the monitor union standing in for the desktop, scope names matching the UI values, and the
-  heading naming the scope and display count.
+- `cargo test`: **167 passed, 0 failed, 2 ignored** at the `v1.2.14` tag, **172** after the two size-fallback
+  rounds. New tests cover the password sealing round trip, the sealed-looking password, monitor row parsing
+  with bad rows dropped, the three scopes picking the right areas, the monitor union standing in for the
+  desktop, scope names matching the UI values, the heading naming the scope and display count, the shared
+  message budget, the ladder's shape, and — for the window path — the exact `capture` command string in all
+  four shapes and `planned_images` counting attachments instead of accounts.
 - The helper was driven over its real pipe protocol instead of assumed: `monitors` replied
   `0,0,1920,1080,1`, `screencap` of a 640x360 area returned base64 beginning `/9j/4AAQSkZJRg` at 33,299
   characters, and a rectangle outside the desktop replied `ERR` with the short message.
+- For the window fallback, over the same pipe against a live notepad window: `capture|pid` and
+  `capture|pid|0|0|1|1` both answered PNG with the identical 16,536-character payload (the equivalence the
+  command builder leans on), `|jpg|85` answered 60,020 characters, `|jpg|25` 38,544, and
+  `capture|pid|0.1|0.1|0.5|0.5|jpg|60` 6,816 — so the tail parses at both index 7 and with a crop in front of
+  it. `screencap` in the same session: PNG 73,916 against 34,788 at q85 and 13,780 at q25.
 - `node --check` clean on every frontend file.
 - The released binary was checked to embed the verified helper: the exact 53,248 bytes of
   `resources/RobloxNative.exe` appear at offset 7,460,385 inside `VantaManager.exe`, and the copy in
@@ -152,8 +174,14 @@ Edit-modal password field (`:1255`), and the Screen card (`:428-458`).
   Measured on a real 1920x1080 grab through the same GDI+ path: PNG 2,076,808 bytes against JPEG 312,814 at
   q85 falling to 114,471 at q25, so the ladder buys about 2.7x. That is the remaining limit: a desktop that
   comes in past ~22 MB at q85 still will not fit at q25, and the answer then is downscaling, which the helper
-  cannot do. Until it can, the send fails with the sizes named instead of posting a doomed file, and window
-  shots (PNG through `PrintWindow`) have no size fallback at all.
+  cannot do. Until it can, the send fails with the sizes named instead of posting a doomed file.
+- Window shots now carry the same fallback, added after the `v1.2.14` tag in a separate step: PNG first, then
+  the shared ladder only if that PNG is over `budget_per_image(planned_images(..))`, so a normal send still
+  ships the crisp PNG and costs nothing extra. A window that will not fit at q25 names both sizes in a `warn`
+  log line; in **Send windows** that account is left out and the rest of the message goes, while the
+  single-account path fails the send and says so. Downscaling is still the missing trick for a window that
+  needs more than the ~2.7x the encoder gives, and each rung is a fresh `PrintWindow` grab, so an animated
+  frame can differ between attempts exactly as on the desktop path.
 - `safe2:` is still the default, so a portable exe alone does not carry accounts between machines. The list
   and passphrase mode are the supported ways to move; nothing warns at import time that imported cookies were
   sealed elsewhere and will only work once re-used.
