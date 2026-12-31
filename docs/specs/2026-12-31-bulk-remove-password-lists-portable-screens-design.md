@@ -1,7 +1,7 @@
 # Vanta Manager — bulk id removal, passwords in the lists, portable-only release, screen capture
 
 Date: 2026-12-31 · Target: source tree `Roblox-Account-Manager-191/VantaManager` · Basis: fork patch, not upstream PR
-Ships as: v1.2.14
+Ships as: v1.2.14 · the oversized-screen re-shot below landed in v1.2.15
 
 ## Intent
 
