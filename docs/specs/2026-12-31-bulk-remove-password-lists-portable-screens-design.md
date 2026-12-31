@@ -88,8 +88,9 @@ are correct here because the helper already declares per-monitor-v2 awareness at
 **JPEG or PNG for the desktop.** Measured on this machine: a 640x360 region came back as 33 KB JPEG against
 158 KB PNG. A 4K desktop as PNG is comfortably past what Discord accepts, and Discord rejects an oversized
 attachment rather than shrinking it, so a too-big send is a silent dead message from the user's side. Whole
-screens are JPEG at q85 (`SCREEN_JPEG_QUALITY`, clamped 5–95); window shots stay PNG because `PrintWindow`
-output carries outlined text that JPEG smears.
+screens open at q85 and step down a ladder (85/70/55/40/25, clamped 5–95 by the helper) until the image fits
+the message budget — see Known gaps; window shots stay PNG because `PrintWindow` output carries outlined text
+that JPEG smears.
 
 **"sent" counts windows, not attachments.** One account with three outlined spots produces three images and
 is still one window in the toast, which is the unit the user was thinking in when he pressed the button.
@@ -142,8 +143,17 @@ Edit-modal password field (`:1255`), and the Screen card (`:428-458`).
 - The screen size line is cached per run, so plugging in a monitor while the app is open leaves it stale
   until the app restarts. The send itself always reads live geometry, so the image is right even when the
   caption is not.
-- A JPEG at q85 of a large multi-monitor desktop can still exceed Discord's attachment ceiling, and there is
-  no re-encode-at-lower-quality fallback yet — the send just fails and logs a warning.
+- An oversized desktop shot is **re-shot at lower quality** instead of failing. Landed after the `v1.2.14` tag
+  on the same round: `capture_screen` walks a quality ladder 85 → 70 → 55 → 40 → 25 and keeps the first image
+  under `budget_per_image(n)`, which splits an 8 MiB message budget across however many screens the send
+  carries. 8 MiB rather than Discord's 10 MB so the multipart framing and the text line have room, since
+  Discord refuses an oversized webhook instead of shrinking it. Each rung is a fresh grab, so the frame can
+  move slightly between attempts — the trade is a picture that arrives over a pixel-perfect one that does not.
+  Measured on a real 1920x1080 grab through the same GDI+ path: PNG 2,076,808 bytes against JPEG 312,814 at
+  q85 falling to 114,471 at q25, so the ladder buys about 2.7x. That is the remaining limit: a desktop that
+  comes in past ~22 MB at q85 still will not fit at q25, and the answer then is downscaling, which the helper
+  cannot do. Until it can, the send fails with the sizes named instead of posting a doomed file, and window
+  shots (PNG through `PrintWindow`) have no size fallback at all.
 - `safe2:` is still the default, so a portable exe alone does not carry accounts between machines. The list
   and passphrase mode are the supported ways to move; nothing warns at import time that imported cookies were
   sealed elsewhere and will only work once re-used.

@@ -173,27 +173,81 @@ async fn helper_image(
     })
 }
 
-/// The desktop as the display shows it. The helper clamps the rect to the
-/// virtual screen itself, so a monitor unplugged between the "monitors" reply
-/// and this call costs a black edge instead of a failed send.
-pub async fn capture_screen(app: &AppHandle, state: &AppState, rect: Rect) -> Result<Shot, String> {
-    helper_image(
-        app,
-        state,
-        &format!(
-            "screencap|{}|{}|{}|{}|jpg|{}",
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            SCREEN_JPEG_QUALITY
-        ),
-        true,
-    )
-    .await
+/// The desktop as the display shows it, retaken at lower quality until the
+/// image is small enough for the message it is going into. The helper clamps the
+/// rect to the virtual screen itself, so a monitor unplugged between the
+/// "monitors" reply and this call costs a black edge instead of a failed send.
+///
+/// Each rung is a fresh grab, so a frame that moved between attempts is expected
+/// rather than a bug - the alternative is refusing a send the user asked for.
+pub async fn capture_screen(
+    app: &AppHandle,
+    state: &AppState,
+    rect: Rect,
+    max_bytes: usize,
+) -> Result<Shot, String> {
+    let mut oversize = 0usize;
+    let mut from_quality = 0u32;
+    for &quality in &SCREEN_QUALITY_LADDER {
+        let shot = helper_image(
+            app,
+            state,
+            &format!(
+                "screencap|{}|{}|{}|{}|jpg|{}",
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                quality
+            ),
+            true,
+        )
+        .await?;
+        if shot.bytes.len() <= max_bytes {
+            if oversize > 0 {
+                crate::native::emit_log(
+                    app,
+                    "info",
+                    "webhook",
+                    &format!(
+                        "Screen was {} MB at quality {}, re-shot at {} and came back {} MB.",
+                        mb(oversize),
+                        from_quality,
+                        quality,
+                        mb(shot.bytes.len())
+                    ),
+                    None,
+                );
+            }
+            return Ok(shot);
+        }
+        oversize = shot.bytes.len();
+        from_quality = quality;
+    }
+    Err(format!(
+        "The screen is still {} MB at the lowest quality, past the {} MB this app will put in one message, so nothing was sent. Pick fewer screens, or send the windows instead.",
+        mb(oversize),
+        mb(WEBHOOK_BUDGET_BYTES)
+    ))
 }
 
-const SCREEN_JPEG_QUALITY: u32 = 85;
+/// Discord's non-Nitro ceiling for a webhook's attachments. It refuses an
+/// oversized message instead of shrinking it, so the capture aims under it and
+/// leaves room for the multipart framing and the text line above the images.
+const WEBHOOK_BUDGET_BYTES: usize = 8 * 1024 * 1024;
+
+/// Quality steps for a desktop shot, walked top-down until the image fits.
+const SCREEN_QUALITY_LADDER: [u32; 5] = [85, 70, 55, 40, 25];
+
+/// What one image may cost when the message carries `count` of them, so a
+/// four-monitor send shares the budget rather than each claiming all of it.
+pub fn budget_per_image(count: usize) -> usize {
+    WEBHOOK_BUDGET_BYTES / count.max(1)
+}
+
+fn mb(bytes: usize) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
 
 pub async fn monitors(app: &AppHandle, state: &AppState) -> Result<Vec<Monitor>, String> {
     let text = crate::helper::call(app, state, "monitors", crate::helper::DEFAULT_TIMEOUT).await?;
@@ -284,8 +338,9 @@ pub async fn send_screen(
     }
     let mut shots = Vec::new();
     let mut last_error = String::new();
+    let cap = budget_per_image(targets.len());
     for (rect, _) in targets {
-        match capture_screen(app, state, rect).await {
+        match capture_screen(app, state, rect, cap).await {
             Ok(shot) => shots.push(shot),
             // One failed monitor doesn't cancel the others; the message says how
             // many screens it carried.
@@ -658,5 +713,42 @@ mod tests {
         assert!(each.contains("2 displays"), "{}", each);
         let one = screen_content(ScreenScope::Separately, 1, when);
         assert!(!one.contains("displays"), "{}", one);
+    }
+
+    #[test]
+    fn the_screen_budget_is_shared_between_the_images() {
+        assert_eq!(budget_per_image(1), 8 * 1024 * 1024);
+        assert_eq!(budget_per_image(2), 4 * 1024 * 1024);
+        assert_eq!(
+            budget_per_image(0),
+            8 * 1024 * 1024,
+            "an empty send keeps the whole budget instead of dividing by zero"
+        );
+        assert!(
+            budget_per_image(4) < budget_per_image(3),
+            "more screens means a tighter cap on each"
+        );
+    }
+
+    #[test]
+    fn the_quality_ladder_starts_where_a_normal_send_does() {
+        assert_eq!(
+            SCREEN_QUALITY_LADDER[0], 85,
+            "the first rung is what a screen send used before it could retry"
+        );
+        for pair in SCREEN_QUALITY_LADDER.windows(2) {
+            assert!(pair[1] < pair[0], "{:?} must step down", SCREEN_QUALITY_LADDER);
+        }
+        assert!(
+            *SCREEN_QUALITY_LADDER.last().unwrap() >= 5,
+            "the helper clamps quality at 5, so a rung below it would be a wasted grab"
+        );
+    }
+
+    #[test]
+    fn an_over_size_screen_names_the_sizes_in_mb() {
+        assert_eq!(mb(8 * 1024 * 1024), "8.0");
+        assert_eq!(mb(1024 * 1024 / 2), "0.5");
+        assert_eq!(mb(0), "0.0", "nothing is rounded up into claiming a megabyte");
     }
 }
