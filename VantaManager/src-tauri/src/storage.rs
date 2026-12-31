@@ -55,6 +55,11 @@ const ACCOUNTS_UNREADABLE: &str =
     "accounts.json could not be read, so saving was stopped to avoid overwriting it. \
      A copy is at accounts.corrupt-backup.json - fix or remove accounts.json, then restart.";
 
+/// The account fields this file keeps sealed at rest. `password` joined because
+/// a login list exported from one PC is worth nothing on another without it:
+/// the cookie is bound to the machine that sealed it.
+const SECRET_FIELDS: [(&str, &str); 2] = [("cookie", "_cookieInvalid"), ("password", "")];
+
 pub fn account_id(a: &Value) -> Option<&str> {
     a.get("id").and_then(Value::as_str)
 }
@@ -63,14 +68,14 @@ fn str_field<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
     a.get(key).and_then(Value::as_str)
 }
 
-/// The handful of account fields the backend itself reads. The record stays
-/// a free-form JSON object everywhere else, since it carries whatever fields
-/// the frontend chooses to store.
+/// The name to show in logs: the username when known, else `fallback`
+/// (normally the account id).
 #[derive(Debug, Clone, Default)]
 pub struct AccountInfo {
     pub username: Option<String>,
     pub user_id: Option<String>,
     pub cookie: String,
+    pub password: String,
     pub game_target: String,
 }
 
@@ -80,12 +85,11 @@ impl AccountInfo {
             username: str_field(a, "username").map(str::to_owned),
             user_id: str_field(a, "userId").map(str::to_owned),
             cookie: str_field(a, "cookie").unwrap_or("").to_owned(),
+            password: str_field(a, "password").unwrap_or("").to_owned(),
             game_target: str_field(a, "gameTarget").unwrap_or("").to_owned(),
         }
     }
 
-    /// The name to show in logs: the username when known, else `fallback`
-    /// (normally the account id).
     pub fn display<'a>(&'a self, fallback: &'a str) -> &'a str {
         self.username.as_deref().unwrap_or(fallback)
     }
@@ -94,15 +98,16 @@ impl AccountInfo {
 struct Decrypted {
     epoch: u64,
     list: Vec<Value>,
-    /// Ciphertext of cookies that failed to decrypt, by account id. They are
-    /// handed to the UI as "" (flagged `_cookieInvalid`), and before this the
-    /// next save of any account wrote that "" back, destroying a cookie that
-    /// was only unreadable under the current key. Now the original bytes go
-    /// back to disk untouched until the account gets a new cookie.
-    undecryptable: HashMap<String, String>,
-    /// plaintext cookie -> the ciphertext it was read from or last written
-    /// as, so a save only pays for encrypting cookies that actually changed.
-    sealed: HashMap<String, String>,
+    /// Ciphertext of a secret that failed to decrypt, by (account id, field).
+    /// They are handed to the UI as "" (the cookie one flagged `_cookieInvalid`),
+    /// and before this the next save of any account wrote that "" back,
+    /// destroying a secret that was only unreadable under the current key. Now
+    /// the original bytes go back to disk untouched until the account gets a new
+    /// value for that field.
+    undecryptable: HashMap<(String, String), String>,
+    /// (field, plaintext secret) -> the ciphertext it was read from or last
+    /// written as, so a save only pays for encrypting what actually changed.
+    sealed: HashMap<(String, String), String>,
     /// Set when a write stored something whose decrypted form isn't known
     /// here; the next access re-reads instead of trusting memory.
     stale: bool,
@@ -121,35 +126,48 @@ pub static ACCOUNTS: AccountStore = AccountStore::new(accounts_path);
 fn seal_account<C: FieldCipher>(
     cipher: &C,
     a: &Value,
-    undecryptable: &HashMap<String, String>,
-    known: &HashMap<String, String>,
-    sealed: &mut HashMap<String, String>,
+    undecryptable: &HashMap<(String, String), String>,
+    known: &HashMap<(String, String), String>,
+    sealed: &mut HashMap<(String, String), String>,
 ) -> Result<(Value, bool), String> {
     let mut out = a.clone();
     let mut passthrough = false;
     let id = account_id(a).map(str::to_owned);
     if let Some(obj) = out.as_object_mut() {
-        // Derived at load time from whether decryption worked; persisting it
-        // made a cookie that later decrypted fine look dead forever.
-        obj.remove("_cookieInvalid");
-        let cookie = obj
-            .get("cookie")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if cookie.is_empty() {
-            if let Some(ct) = id.as_deref().and_then(|id| undecryptable.get(id)) {
-                obj.insert("cookie".into(), Value::String(ct.clone()));
+        for (field, flag) in SECRET_FIELDS {
+            // Derived at load time from whether decryption worked; persisting it
+            // made a cookie that later decrypted fine look dead forever.
+            if !flag.is_empty() {
+                obj.remove(flag);
             }
-        } else if is_encrypted(&cookie) {
-            passthrough = true;
-        } else {
-            let ct = match known.get(&cookie) {
-                Some(ct) => ct.clone(),
-                None => cipher.seal(&cookie)?,
-            };
-            sealed.insert(cookie, ct.clone());
-            obj.insert("cookie".into(), Value::String(ct));
+            let plain = obj
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if plain.is_empty() {
+                if let Some(ct) = id
+                    .as_deref()
+                    .and_then(|id| undecryptable.get(&(id.to_owned(), field.to_owned())))
+                {
+                    obj.insert(field.into(), Value::String(ct.clone()));
+                }
+            } else if field == "cookie" && is_encrypted(&plain) {
+                // Only a cookie is trusted as "already sealed": a record can be
+                // re-added whole with its tags intact. A password is never sent
+                // sealed, so the same prefix is just an unlucky password - and
+                // passing it through would store it in the clear and read back
+                // as empty.
+                passthrough = true;
+            } else {
+                let key = (field.to_owned(), plain);
+                let ct = match known.get(&key) {
+                    Some(ct) => ct.clone(),
+                    None => cipher.seal(&key.1)?,
+                };
+                sealed.insert(key, ct.clone());
+                obj.insert(field.into(), Value::String(ct));
+            }
         }
         obj.insert("_enc".into(), Value::Bool(true));
     }
@@ -181,29 +199,37 @@ impl AccountStore {
         for mut a in raw {
             let id = account_id(&a).map(str::to_owned);
             if let Some(obj) = a.as_object_mut() {
-                let ct = obj
-                    .get("cookie")
-                    .and_then(Value::as_str)
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_owned);
-                if let Some(ct) = ct {
+                for (field, flag) in SECRET_FIELDS {
+                    let Some(ct) = obj
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned)
+                    else {
+                        continue;
+                    };
                     match cipher.open(&ct) {
                         Some(plain) => {
                             if is_encrypted(&ct) && !plain.is_empty() {
-                                d.sealed.insert(plain.clone(), ct);
+                                d.sealed.insert((field.to_owned(), plain.clone()), ct);
                             }
-                            obj.remove("_cookieInvalid");
-                            obj.insert("cookie".into(), Value::String(plain));
+                            if !flag.is_empty() {
+                                obj.remove(flag);
+                            }
+                            obj.insert(field.into(), Value::String(plain));
                         }
-                        // Decrypt failure means the cookie is unusable; flag
-                        // it immediately instead of waiting on the renderer's
+                        // Decrypt failure means the secret is unusable; flag the
+                        // cookie immediately instead of waiting on the renderer's
                         // async validation to find out.
                         None => {
-                            if let Some(id) = id {
-                                d.undecryptable.insert(id, ct);
+                            if let Some(id) = id.as_ref() {
+                                d.undecryptable
+                                    .insert((id.clone(), field.to_owned()), ct);
                             }
-                            obj.insert("_cookieInvalid".into(), Value::Bool(true));
-                            obj.insert("cookie".into(), Value::String(String::new()));
+                            if !flag.is_empty() {
+                                obj.insert(flag.into(), Value::Bool(true));
+                            }
+                            obj.insert(field.into(), Value::String(String::new()));
                         }
                     }
                 }
@@ -287,20 +313,27 @@ impl AccountStore {
         write_json_array(&path, &out).map_err(|e| e.to_string())?;
 
         // Bring memory in line with what a fresh load of that file returns.
-        d.undecryptable.retain(|id, _| {
-            next.iter().any(|a| {
-                account_id(a) == Some(id.as_str())
-                    && str_field(a, "cookie").unwrap_or("").is_empty()
-            })
+        d.undecryptable.retain(|(id, field), _| {
+            next.iter()
+                .any(|a| account_id(a) == Some(id.as_str()) && str_field(a, field).unwrap_or("").is_empty())
         });
         for a in &mut next {
             let id = account_id(a).map(str::to_owned);
             if let Some(obj) = a.as_object_mut() {
                 obj.insert("_enc".into(), Value::Bool(true));
-                if id.is_some_and(|id| d.undecryptable.contains_key(&id)) {
-                    obj.insert("_cookieInvalid".into(), Value::Bool(true));
-                } else {
-                    obj.remove("_cookieInvalid");
+                for (field, flag) in SECRET_FIELDS {
+                    if flag.is_empty() {
+                        continue;
+                    }
+                    let unreadable = id.as_ref().is_some_and(|id| {
+                        d.undecryptable
+                            .contains_key(&(id.clone(), field.to_owned()))
+                    });
+                    if unreadable {
+                        obj.insert(flag.into(), Value::Bool(true));
+                    } else {
+                        obj.remove(flag);
+                    }
                 }
             }
         }
@@ -310,13 +343,13 @@ impl AccountStore {
         Ok(())
     }
 
-    /// Re-encrypts every account cookie (and the generated-account history)
+    /// Re-encrypts every account secret (and the generated-account history)
     /// under whatever key `switch` installs. Both stores stay locked from the
     /// first read to the last write, so no save can slip in under the old key
-    /// halfway through. Refuses up front if any cookie doesn't decrypt under
-    /// the current key, because re-encrypting it would turn "unreadable for
-    /// now" into "gone". If the accounts can't be written, `switch`'s undo
-    /// runs so the key on record still matches the ciphertext on disk.
+    /// halfway through. Refuses up front if any secret doesn't decrypt under the
+    /// current key, because re-encrypting it would turn "unreadable for now"
+    /// into "gone". If the accounts can't be written, `switch`'s undo runs so
+    /// the key on record still matches the ciphertext on disk.
     pub fn rekey<C: FieldCipher, U: FnOnce()>(
         &self,
         cipher: &C,
@@ -338,15 +371,16 @@ impl AccountStore {
         let mut plain = Vec::with_capacity(raw.len());
         for mut a in raw {
             if let Some(obj) = a.as_object_mut() {
-                let ct = obj
-                    .get("cookie")
-                    .and_then(Value::as_str)
-                    .filter(|c| !c.is_empty())
-                    .map(str::to_owned);
-                if let Some(ct) = ct {
+                for (field, _) in SECRET_FIELDS {
+                    let ct = obj
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned);
+                    let Some(ct) = ct else { continue };
                     match cipher.open(&ct).filter(|p| !p.is_empty()) {
                         Some(p) => {
-                            obj.insert("cookie".into(), Value::String(p));
+                            obj.insert(field.into(), Value::String(p));
                         }
                         None => return Err("decrypt failed".into()),
                     }
@@ -767,6 +801,55 @@ mod tests {
         s.update(&c, |l| l[0]["cookie"] = "fresh".into()).unwrap();
         assert_eq!(disk(&(s.path)())[0]["cookie"], "gs:a:fresh");
         assert!(s.load(&c)[0].get("_cookieInvalid").is_none());
+    }
+
+    #[test]
+    fn a_password_is_sealed_with_the_cookie_and_kept_when_unreadable() {
+        let s = store!(pw_keep, "accounts.json");
+        jsonfile::write_atomic(
+            &(s.path)(),
+            r#"[{"id":"1","cookie":"gs:a:ck","password":"gs:z:old"}]"#,
+        )
+        .unwrap();
+        let c = Fake::new();
+        assert_eq!(
+            s.load(&c)[0]["password"], "",
+            "a password the current key cannot open reads as none"
+        );
+
+        s.update(&c, |l| l[0]["note"] = "edited".into()).unwrap();
+        assert_eq!(
+            disk(&(s.path)())[0]["password"], "gs:z:old",
+            "the unreadable password must not be saved back as \"\""
+        );
+
+        // What the user types is sealed going out and plain coming back, without
+        // disturbing the cookie beside it.
+        s.update(&c, |l| l[0]["password"] = "hunter2".into())
+            .unwrap();
+        let on_disk = disk(&(s.path)());
+        assert_eq!(on_disk[0]["password"], "gs:a:hunter2");
+        assert_eq!(on_disk[0]["cookie"], "gs:a:ck");
+        assert_eq!(s.load(&c)[0]["password"], "hunter2");
+    }
+
+    #[test]
+    fn a_password_that_looks_like_sealed_text_is_still_sealed() {
+        let s = store!(pw_lookalike, "accounts.json");
+        jsonfile::write_atomic(&(s.path)(), r#"[{"id":"1","cookie":"gs:a:ck"}]"#).unwrap();
+        let c = Fake::new();
+
+        // Someone whose password starts with a ciphertext tag is a plain value,
+        // not a sealed one: it must not land on disk in the clear, and it must
+        // read back rather than show as "no password saved".
+        s.update(&c, |l| l[0]["password"] = "gs:not-really-sealed".into())
+            .unwrap();
+        assert_eq!(
+            disk(&(s.path)())[0]["password"],
+            "gs:a:gs:not-really-sealed",
+            "the tag prefix is part of the password, so the whole thing gets sealed"
+        );
+        assert_eq!(s.load(&c)[0]["password"], "gs:not-really-sealed");
     }
 
     #[test]

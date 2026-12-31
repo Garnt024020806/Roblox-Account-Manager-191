@@ -164,7 +164,9 @@ pub fn run() {
             commands::antiafk_status,
             commands::accounts_load,
             commands::accounts_add,
+            commands::accounts_add_many,
             commands::accounts_remove,
+            commands::accounts_remove_many,
             commands::accounts_update,
             commands::accounts_reorder,
             commands::accounts_export_cookies,
@@ -223,6 +225,9 @@ pub fn run() {
             commands::app_version,
             commands::tracking_capture_preview,
             commands::tracking_capture_and_send,
+            commands::tracking_screen_info,
+            commands::tracking_send_screen,
+            commands::tracking_send_windows,
             commands::tracking_validate_webhook,
         ])
         .build(tauri::generate_context!())

@@ -30,7 +30,12 @@
 
     loadAccounts: () => invoke('accounts_load'),
     addAccount: (account) => invoke('accounts_add', { account }),
+    // One write for a whole imported list; addAccount per line rewrote the file
+    // once per account.
+    addAccounts: (accounts) => invoke('accounts_add_many', { accounts }),
     removeAccount: (id) => invoke('accounts_remove', { id }),
+    // Bulk removal answers with what was really gone.
+    removeAccounts: (ids) => invoke('accounts_remove_many', { ids }),
     updateAccount: (id, data) => invoke('accounts_update', { id, data }),
     reorderAccounts: (ids) => invoke('accounts_reorder', { ids }),
     exportCookies: (ids, format) => invoke('accounts_export_cookies', { ids, format }),
@@ -85,6 +90,12 @@
 
     trackingCapturePreview: (id) => invoke('tracking_capture_preview', { id }),
     trackingCaptureAndSend: (id, username, webhookUrl, regions) => invoke('tracking_capture_and_send', { id, username, webhookUrl, regions }),
+    // What the screen modes will capture, before sending one.
+    trackingScreenInfo: () => invoke('tracking_screen_info'),
+    // scope: 'all' | 'each' | 'primary'
+    trackingSendScreen: (webhookUrl, scope) => invoke('tracking_send_screen', { webhookUrl, scope }),
+    // [{ id, label, regions }] -> one message holding every window.
+    trackingSendWindows: (webhookUrl, shots) => invoke('tracking_send_windows', { webhookUrl, shots }),
     trackingValidateWebhook: (url) => invoke('tracking_validate_webhook', { url }),
 
     loadSettings: () => invoke('settings_load'),

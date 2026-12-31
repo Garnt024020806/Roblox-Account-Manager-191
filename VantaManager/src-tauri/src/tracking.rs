@@ -1,10 +1,357 @@
 // Account instance screenshots, optionally cropped to a per-account outlined
-// region, delivered to a Discord webhook. No files touch disk; the resident
-// helper's "capture" request returns the PNG as base64 on the same pipe it
-// serves everything else (see RobloxNative.cs), so this module just
-// decodes/re-encodes bytes in memory.
+// region, and whole-desktop shots, delivered to a Discord webhook. No files
+// touch disk; the resident helper's "capture"/"screencap" requests return the
+// image as base64 on the same pipe it serves everything else (see
+// RobloxNative.cs), so this module just decodes/re-encodes bytes in memory.
 use crate::state::AppState;
+use serde_json::{json, Value};
 use tauri::AppHandle;
+
+/// One attachment for a webhook message, with the shape it must be named and
+/// typed as. Desktop shots are JPEG because a 4K PNG passes Discord's
+/// attachment limit, and an oversized file is rejected rather than shrunk.
+pub struct Shot {
+    pub bytes: Vec<u8>,
+    pub ext: &'static str,
+    pub mime: &'static str,
+}
+
+impl Shot {
+    fn png(bytes: Vec<u8>) -> Shot {
+        Shot {
+            bytes,
+            ext: "png",
+            mime: "image/png",
+        }
+    }
+    fn jpg(bytes: Vec<u8>) -> Shot {
+        Shot {
+            bytes,
+            ext: "jpg",
+            mime: "image/jpeg",
+        }
+    }
+}
+
+/// Physical-pixel rectangle, as the helper reports and accepts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Monitor {
+    pub rect: Rect,
+    pub primary: bool,
+}
+
+/// What "the whole screen" means for one send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenScope {
+    /// Every monitor in one image. Unevenly stacked screens leave black bands.
+    Together,
+    /// One attachment per monitor, each at its own exact size.
+    Separately,
+    /// The monitor Windows calls primary, or the left-most one if none claims it.
+    Primary,
+}
+
+pub fn scope_from_str(raw: &str) -> ScreenScope {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "each" | "separate" | "per" => ScreenScope::Separately,
+        "primary" => ScreenScope::Primary,
+        _ => ScreenScope::Together,
+    }
+}
+
+/// "x,y,w,h,primary;x,y,w,h,primary" -> monitors. A malformed group is dropped
+/// rather than failing the whole reply: one bad row shouldn't hide the screens
+/// that did report.
+pub fn parse_monitors(text: &str) -> Vec<Monitor> {
+    text.split(';')
+        .filter_map(|group| {
+            let n: Vec<i32> = group
+                .split(',')
+                .filter_map(|part| part.trim().parse::<i32>().ok())
+                .collect();
+            if n.len() < 5 {
+                return None;
+            }
+            Some(Monitor {
+                rect: Rect {
+                    x: n[0],
+                    y: n[1],
+                    w: n[2],
+                    h: n[3],
+                },
+                primary: n[4] != 0,
+            })
+        })
+        .collect()
+}
+
+/// "x,y,w,h" for the whole virtual desktop.
+pub fn parse_bounds(text: &str) -> Option<Rect> {
+    let n: Vec<i32> = text
+        .split(',')
+        .filter_map(|part| part.trim().parse::<i32>().ok())
+        .collect();
+    if n.len() < 4 || n[2] <= 0 || n[3] <= 0 {
+        return None;
+    }
+    Some(Rect {
+        x: n[0],
+        y: n[1],
+        w: n[2],
+        h: n[3],
+    })
+}
+
+/// The areas to capture for one send, with the label each is reported under.
+/// Falls back to the virtual-desktop bounds when no monitor reported usable
+/// size, so a strange driver answer still produces a picture instead of nothing.
+pub fn screen_rects(scope: ScreenScope, monitors: &[Monitor], bounds: Rect) -> Vec<(Rect, String)> {
+    let usable: Vec<&Monitor> = monitors.iter().filter(|m| m.rect.w > 0 && m.rect.h > 0).collect();
+    match scope {
+        ScreenScope::Together => vec![(bounds, "All screens".to_string())],
+        ScreenScope::Separately => usable
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.rect, format!("Screen {}", i + 1)))
+            .collect(),
+        ScreenScope::Primary => {
+            let one = usable
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| usable.first())
+                .map(|m| m.rect);
+            vec![(one.unwrap_or(bounds), "Primary screen".to_string())]
+        }
+    }
+}
+
+/// The text line above the attachments. Names the machine because one webhook
+/// is often fed by more than one PC, and a bare timestamp can't tell them apart.
+pub fn screen_content(scope: ScreenScope, shots: usize, when: chrono::DateTime<chrono::Utc>) -> String {
+    let head: String = match scope {
+        ScreenScope::Together => "All screens".to_string(),
+        ScreenScope::Separately => if shots > 1 {
+            format!("Screen {} displays", shots)
+        } else {
+            "Screen".to_string()
+        },
+        ScreenScope::Primary => "Primary screen".to_string(),
+    };
+    match std::env::var("COMPUTERNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
+    {
+        Some(host) => format!("**{}** \u{2014} {} \u{2014} {}", head, host, when.format("%Y-%m-%d %H:%M:%S UTC")),
+        None => format!("**{}** \u{2014} {}", head, when.format("%Y-%m-%d %H:%M:%S UTC")),
+    }
+}
+
+async fn helper_image(
+    app: &AppHandle,
+    state: &AppState,
+    cmd: &str,
+    as_jpg: bool,
+) -> Result<Shot, String> {
+    let b64 = crate::helper::call(app, state, cmd, crate::helper::CAPTURE_TIMEOUT).await?;
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| "The screenshot came back unreadable".to_string())?;
+    Ok(if as_jpg {
+        Shot::jpg(bytes)
+    } else {
+        Shot::png(bytes)
+    })
+}
+
+/// The desktop as the display shows it. The helper clamps the rect to the
+/// virtual screen itself, so a monitor unplugged between the "monitors" reply
+/// and this call costs a black edge instead of a failed send.
+pub async fn capture_screen(app: &AppHandle, state: &AppState, rect: Rect) -> Result<Shot, String> {
+    helper_image(
+        app,
+        state,
+        &format!(
+            "screencap|{}|{}|{}|{}|jpg|{}",
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            SCREEN_JPEG_QUALITY
+        ),
+        true,
+    )
+    .await
+}
+
+const SCREEN_JPEG_QUALITY: u32 = 85;
+
+pub async fn monitors(app: &AppHandle, state: &AppState) -> Result<Vec<Monitor>, String> {
+    let text = crate::helper::call(app, state, "monitors", crate::helper::DEFAULT_TIMEOUT).await?;
+    let list = parse_monitors(text.trim());
+    if list.is_empty() {
+        return Err("The displays on this PC could not be read".to_string());
+    }
+    Ok(list)
+}
+
+/// The monitors, plus the desktop box they sit in. The helper's own
+/// virtual-desktop answer is preferred; the union is the fallback for a driver
+/// that answers with nothing usable.
+async fn desktop_geometry(app: &AppHandle, state: &AppState) -> Result<(Vec<Monitor>, Rect), String> {
+    let list = monitors(app, state).await?;
+    let bounds = crate::helper::call(app, state, "screenbounds", crate::helper::DEFAULT_TIMEOUT)
+        .await
+        .ok()
+        .and_then(|t| parse_bounds(t.trim()))
+        .unwrap_or_else(|| union_of(&list));
+    Ok((list, bounds))
+}
+
+/// Everything the UI needs to describe the screen modes before sending: how many
+/// displays there are, and the real pixel sizes each mode will capture.
+pub async fn screen_info(app: &AppHandle, state: &AppState) -> Result<Value, String> {
+    let (list, bounds) = desktop_geometry(app, state).await?;
+    let rects: Vec<Value> = list
+        .iter()
+        .map(|m| {
+            json!({
+                "x": m.rect.x, "y": m.rect.y, "w": m.rect.w, "h": m.rect.h,
+                "primary": m.primary,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "count": list.len(),
+        "monitors": rects,
+        "bounds": { "x": bounds.x, "y": bounds.y, "w": bounds.w, "h": bounds.h },
+    }))
+}
+
+/// The smallest rect holding every monitor; what "all screens" means if the
+/// helper's own virtual-desktop answer is unusable.
+fn union_of(monitors: &[Monitor]) -> Rect {
+    let mut rects: Vec<&Monitor> = monitors.iter().filter(|m| m.rect.w > 0 && m.rect.h > 0).collect();
+    if rects.is_empty() {
+        return Rect {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+    }
+    rects.sort_by_key(|m| m.rect.x);
+    let left = rects.first().unwrap().rect.x;
+    let right = rects.iter().map(|m| m.rect.x + m.rect.w).max().unwrap_or(left);
+    rects.sort_by_key(|m| m.rect.y);
+    let top = rects.first().unwrap().rect.y;
+    let bottom = rects.iter().map(|m| m.rect.y + m.rect.h).max().unwrap_or(top);
+    Rect {
+        x: left,
+        y: top,
+        w: right - left,
+        h: bottom - top,
+    }
+}
+
+/// One webhook message holding the desktop, whatever scope was asked for.
+/// Returns how many images actually went out, so the UI can say "2 screens"
+/// instead of claiming a send it didn't see.
+pub async fn send_screen(
+    app: &AppHandle,
+    state: &AppState,
+    webhook_url: &str,
+    scope: ScreenScope,
+) -> Result<usize, String> {
+    validate_webhook_url(webhook_url)?;
+    let (list, bounds) = desktop_geometry(app, state).await?;
+    if bounds.w <= 0 || bounds.h <= 0 {
+        return Err("This PC reported a screen of no size, so there is nothing to capture.".to_string());
+    }
+    let targets = screen_rects(scope, &list, bounds);
+    if targets.is_empty() {
+        return Err("No monitor reported a usable size.".to_string());
+    }
+    let mut shots = Vec::new();
+    let mut last_error = String::new();
+    for (rect, _) in targets {
+        match capture_screen(app, state, rect).await {
+            Ok(shot) => shots.push(shot),
+            // One failed monitor doesn't cancel the others; the message says how
+            // many screens it carried.
+            Err(e) => last_error = e,
+        }
+    }
+    if shots.is_empty() {
+        return Err(if last_error.is_empty() {
+            "The screenshot failed".to_string()
+        } else {
+            last_error
+        });
+    }
+    let sent = shots.len();
+    let content = screen_content(scope, sent, chrono::Utc::now());
+    send_to_discord_webhook(state, webhook_url, shots, &content).await?;
+    Ok(sent)
+}
+
+/// One webhook message holding several Roblox windows, each with its own
+/// outlined spots. A window that isn't running is reported, not fatal: the
+/// point of the bulk action is that the rest still arrive.
+pub async fn send_windows(
+    app: &AppHandle,
+    state: &AppState,
+    webhook_url: &str,
+    shots: &[(String, String, Vec<(f64, f64, f64, f64)>)],
+) -> Result<Vec<String>, String> {
+    validate_webhook_url(webhook_url)?;
+    let mut images = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for (id, label, regions) in shots {
+        let before = images.len();
+        if regions.is_empty() {
+            match capture_account_png(app, state, id, None).await {
+                Ok(bytes) => images.push(Shot::png(bytes)),
+                Err(_) => skipped.push(label.clone()),
+            }
+        } else {
+            for region in regions {
+                match capture_account_png(app, state, id, Some(*region)).await {
+                    Ok(bytes) => images.push(Shot::png(bytes)),
+                    Err(_) => break,
+                }
+            }
+            if images.len() == before {
+                skipped.push(label.clone());
+            }
+        }
+    }
+    if images.is_empty() {
+        return Err(if skipped.is_empty() {
+            "Nothing could be captured".to_string()
+        } else {
+            format!("None of the {} window(s) could be captured.", skipped.len())
+        });
+    }
+    let content = format!(
+        "**{} Roblox window{}** \u{2014} {}",
+        images.len(),
+        if images.len() == 1 { "" } else { "s" },
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+    );
+    send_to_discord_webhook(state, webhook_url, images, &content).await?;
+    Ok(skipped)
+}
 
 pub async fn capture_account_png(
     app: &AppHandle,
@@ -83,14 +430,14 @@ pub fn validate_webhook_url(url: &str) -> Result<(), String> {
 pub async fn send_to_discord_webhook(
     state: &AppState,
     webhook_url: &str,
-    images: Vec<Vec<u8>>,
+    images: Vec<Shot>,
     content: &str,
 ) -> Result<(), String> {
     let mut form = reqwest::multipart::Form::new().text("content", content.to_string());
     for (i, image) in images.into_iter().enumerate() {
-        let part = reqwest::multipart::Part::bytes(image)
-            .file_name(format!("screenshot-{}.png", i + 1))
-            .mime_str("image/png")
+        let part = reqwest::multipart::Part::bytes(image.bytes)
+            .file_name(format!("screenshot-{}.{}", i + 1, image.ext))
+            .mime_str(image.mime)
             .map_err(|e| e.to_string())?;
         form = form.part(format!("files[{}]", i), part);
     }
@@ -127,10 +474,14 @@ pub async fn capture_and_send(
     validate_webhook_url(webhook_url)?;
     let mut images = Vec::new();
     if regions.is_empty() {
-        images.push(capture_account_png(app, state, account_id, None).await?);
+        images.push(Shot::png(
+            capture_account_png(app, state, account_id, None).await?,
+        ));
     } else {
         for region in regions {
-            images.push(capture_account_png(app, state, account_id, Some(region)).await?);
+            images.push(Shot::png(
+                capture_account_png(app, state, account_id, Some(region)).await?,
+            ));
         }
     }
     let content = format!(
@@ -186,5 +537,126 @@ mod tests {
         for url in ["", "   ", "not a url", "discord.com/api/webhooks/1/t"] {
             assert!(validate_webhook_url(url).is_err(), "accepted {:?}", url);
         }
+    }
+
+    fn mon(x: i32, y: i32, w: i32, h: i32, primary: bool) -> Monitor {
+        Monitor {
+            rect: Rect { x, y, w, h },
+            primary,
+        }
+    }
+
+    #[test]
+    fn monitor_rows_parse_and_bad_ones_drop() {
+        let list = parse_monitors("1920,0,1920,1080,0;0,0,1920,1080,1;junk;3840,0,10");
+        assert_eq!(
+            list,
+            vec![mon(1920, 0, 1920, 1080, false), mon(0, 0, 1920, 1080, true)],
+            "the helper's order is kept and a short row is skipped, not fatal"
+        );
+        assert_eq!(parse_monitors(""), vec![]);
+        assert_eq!(
+            parse_bounds("0,0,3840,1080"),
+            Some(Rect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 1080
+            })
+        );
+        // A zero-width answer is not a screen; the caller falls back to the
+        // monitor union instead of capturing nothing.
+        assert_eq!(parse_bounds("0,0,0,1080"), None);
+    }
+
+    #[test]
+    fn screen_scopes_pick_the_right_areas() {
+        let two = vec![mon(0, 0, 1920, 1080, true), mon(1920, 0, 2560, 1440, false)];
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            w: 4480,
+            h: 1440,
+        };
+        let together = screen_rects(ScreenScope::Together, &two, bounds);
+        assert_eq!(together.len(), 1);
+        assert_eq!(together[0].0, bounds);
+
+        let each = screen_rects(ScreenScope::Separately, &two, bounds);
+        assert_eq!(
+            each.iter().map(|e| e.0).collect::<Vec<_>>(),
+            vec![two[0].rect, two[1].rect],
+            "each monitor keeps its own size, so no black band is shipped"
+        );
+        assert_eq!(each[1].1, "Screen 2");
+
+        let primary = screen_rects(ScreenScope::Primary, &two, bounds);
+        assert_eq!(primary.len(), 1);
+        assert_eq!(primary[0].0, Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080
+        });
+        // No monitor flagged primary (some drivers do this) still answers with a
+        // real screen rather than an empty list.
+        let unflagged = vec![mon(1920, 0, 1920, 1080, false)];
+        assert_eq!(
+            screen_rects(ScreenScope::Primary, &unflagged, bounds)[0].0,
+            unflagged[0].rect
+        );
+        assert_eq!(
+            screen_rects(ScreenScope::Separately, &[], bounds),
+            Vec::<(Rect, String)>::new(),
+            "no monitor means nothing to attach, and the caller says so"
+        );
+    }
+
+    #[test]
+    fn the_union_of_monitors_is_the_desktop_when_the_helper_says_nothing() {
+        let two = vec![mon(0, 300, 1920, 1080, true), mon(1920, 0, 2560, 1440, false)];
+        assert_eq!(
+            union_of(&two),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 4480,
+                h: 1440
+            },
+            "the box spans 0..4480 wide and 0..1440 tall; the shifted monitor is inside that"
+        );
+        assert_eq!(
+            union_of(&[]),
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0
+            }
+        );
+    }
+
+    #[test]
+    fn scope_names_come_from_the_ui_values() {
+        assert_eq!(scope_from_str("each"), ScreenScope::Separately);
+        assert_eq!(scope_from_str("  Primary "), ScreenScope::Primary);
+        assert_eq!(scope_from_str("all"), ScreenScope::Together);
+        // An unknown or missing value captures the whole desktop, which is the
+        // asked-for behaviour, rather than silently sending nothing.
+        assert_eq!(scope_from_str(""), ScreenScope::Together);
+    }
+
+    #[test]
+    fn the_screen_heading_names_the_scope_and_the_display_count() {
+        let when = chrono::DateTime::parse_from_rfc3339("2026-12-31T18:20:11Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let together = screen_content(ScreenScope::Together, 1, when);
+        assert!(together.contains("**All screens**"), "{}", together);
+        assert!(together.contains("2026-12-31 18:20:11 UTC"), "{}", together);
+        let each = screen_content(ScreenScope::Separately, 2, when);
+        assert!(each.contains("2 displays"), "{}", each);
+        let one = screen_content(ScreenScope::Separately, 1, when);
+        assert!(!one.contains("displays"), "{}", one);
     }
 }

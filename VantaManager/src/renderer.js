@@ -2362,6 +2362,14 @@ async function _runWithConcurrency(items, limit, worker) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
 }
 
+// A list added without signing in has no Roblox ID - the line only carried
+// credentials. This pass already asks Roblox who the cookie belongs to, so it
+// fills the gap here rather than leaving cards with no avatar and no name.
+async function _fillMissingId(a, res) {
+  if (a.userId || !res || !res.ok || !res.userId) return;
+  try { await api.updateAccount(a.id, { userId: res.userId }); a.userId = res.userId; } catch {}
+}
+
 let _cookieCheckRunning = false;
 async function checkCookieHealth(list) {
   if (_cookieCheckRunning) return;
@@ -2385,6 +2393,7 @@ async function checkCookieHealth(list) {
         // re-checks instead of accusing a good cookie.
         const st = (res && res.ok) ? 'ok' : (res && res.reachable === false ? 'unknown' : 'dead');
         _cookieStatus[a.id] = st;
+        if (st === 'ok') await _fillMissingId(a, res);
         if (st === 'dead') logEntry('warn', 'cookie', `Cookie invalid for ${a.username || a.id}${res && res.reason ? ': ' + res.reason : ''}`, { accountId: a.id, username: a.username || null, userId: a.userId || null });
         else if (st === 'unknown') logEntry('warn', 'cookie', `Could not reach Roblox to check ${a.username || a.id}`, { accountId: a.id, username: a.username || null, userId: a.userId || null });
         else logEntry('info', 'cookie', `Cookie valid for ${a.username || a.id}`, { accountId: a.id, username: a.username || null, userId: a.userId || null });
@@ -2434,6 +2443,7 @@ async function recheckAllCookies(force) {
         return;
       }
       const next = (res && res.ok) ? 'ok' : 'dead';
+      if (next === 'ok') await _fillMissingId(a, res);
       if (next !== prev) {
         _cookieStatus[a.id] = next;
         applyCookieStatus(a.id); // toggles .cookie-dead on the card (badge + ring)
@@ -2849,7 +2859,7 @@ async function addByCreds() {
     setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>' + esc((res && res.error) || 'Login failed'));
     return;
   }
-  await finishLogin(res);
+  await finishLogin(res, password);
 }
 
 function backToChoose() {
@@ -3030,7 +3040,43 @@ function parseCredList(text) {
 
 function showListPanel() {
   _showPanel('list');
+  paintListMode();
   setTimeout(() => document.getElementById('login-list-input').focus(), 50);
+}
+
+function listAddsAsSaved() {
+  return !!document.getElementById('list-as-saved')?.checked;
+}
+
+// The two modes do different things to the same lines, so the hint says which is
+// in force instead of leaving "Add All" to be guessed.
+function paintListMode() {
+  const el = document.getElementById('list-mode-hint');
+  if (!el) return;
+  el.innerHTML = listAddsAsSaved()
+    ? 'Nothing is sent to Roblox. Every line is saved as it stands, so a list from another PC lands whole.'
+    : 'Signs in on Roblox for each line in turn, so a long list takes a while. Each account keeps the password it signed in with.';
+}
+
+// An export file is usually a few hundred lines; typing them into the box is the
+// work, not reading them. Replaces the box contents rather than appending, so a
+// second load cannot double the list.
+function loadListFile(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const box = document.getElementById('login-list-input');
+  const read = new FileReader();
+  read.onerror = () => toast('Could not read that file', 'err');
+  read.onload = () => {
+    // Notepad writes a BOM; an unseen character in front of the first
+    // username makes line one "unreadable" for a reason nobody can see.
+    box.value = String(read.result || '').replace(/^\uFEFF/, '');
+    toast('Loaded ' + file.name, 'ok');
+  };
+  read.readAsText(file);
+  // Cleared so the same file can be picked twice, and so an unreadable one
+  // does not silently re-read on the next open.
+  input.value = '';
 }
 
 function stopCredList() {
@@ -3053,6 +3099,48 @@ async function addCredList() {
       ok.length ? `Nothing new to add - ${dupe} already saved` + (bad.length ? `, ${bad.length} unreadable line(s)` : '')
         : bad.length ? `Nothing usable - "${bad[0][0]}" ${bad[0][1]}`
         : 'Paste one username:password per line'));
+    return;
+  }
+  // "Add without signing in": one write, and nothing sent to Roblox. This exists
+  // for a list carried off another PC, whose cookies were sealed with that
+  // machine's key - signing in for each line would die on every account that now
+  // wants a code, while the username, password and cookie are worth keeping
+  // whatever happens to that session. The cookie-health pass checks the saved
+  // cookies on its own tick and marks the ones Roblox turns away.
+  if (listAddsAsSaved()) {
+    const sBtn = document.getElementById('btn-list-add');
+    sBtn.disabled = true;
+    sBtn.innerHTML = '<div class="spin"></div>Adding';
+    setStatus('login-status', 'load', '<div class="spin"></div>Saving ' + fresh.length
+      + ' account' + (fresh.length === 1 ? '' : 's') + '…');
+    let saved = null, why = '';
+    try {
+      saved = await api.addAccounts(fresh.map(x => ({
+        username: x.username, userId: null, password: x.password,
+        cookie: x.cookie || '', gameTarget: '', nickname: '',
+      })));
+    } catch (e) { why = String((e && e.message) || e); }
+    sBtn.disabled = false;
+    sBtn.innerHTML = '<span class="material-icons-round" style="font-size:15px">login</span>Add All';
+    if (!saved) {
+      setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>'
+        + esc('Could not save the list: ' + (why || 'unknown error')));
+      return;
+    }
+    accounts.push(...saved);
+    for (const a of saved) logEntry('ok', 'cookie', `Added ${a.username} from a pasted login list`, { accountId: a.id, username: a.username });
+    for (const [line, lwhy] of bad) logEntry('warn', 'cookie', `Skipped an unreadable list line: ${line} - ${lwhy}`);
+    box.value = '';
+    render();
+    const bare = saved.filter(a => !a.cookie).length;
+    const bits = [saved.length + ' added'];
+    if (bare) bits.push(bare + ' without a cookie - sign in to get one');
+    if (dupe) bits.push(dupe + ' already saved');
+    if (bad.length) bits.push(bad.length + ' unreadable line(s)');
+    const asSavedSummary = bits.join(' · ');
+    logEntry(bare || bad.length ? 'warn' : 'info', 'cookie', 'Imported a login list as saved: ' + asSavedSummary);
+    setStatus('login-status', 'ok', '<span class="material-icons-round">check_circle</span>' + esc(asSavedSummary));
+    setTimeout(() => closeModal('m-login'), 1400);
     return;
   }
   const btn = document.getElementById('btn-list-add');
@@ -3125,12 +3213,12 @@ function cancelLogin() {
   api.cancelLogin && api.cancelLogin();
 }
 
-async function finishLogin(res) {
+async function finishLogin(res, password) {
   setStatus('login-status', 'ok', '<span class="material-icons-round">check_circle</span>Signed in as ' + esc(res.username));
   // accounts_add can fail (e.g. the store couldn't be written); say so instead
   // of sitting on "Signed in as ..." with nothing added.
   let a;
-  try { a = await api.addAccount({ username: res.username, userId: res.userId, cookie: res.cookie, gameTarget: '' }); }
+  try { a = await api.addAccount({ username: res.username, userId: res.userId, cookie: res.cookie, password: password || '', gameTarget: '' }); }
   catch (e) { a = null; setStatus('login-status', 'err', '<span class="material-icons-round">error_outline</span>' + esc('Could not save the account: ' + (e?.message || e))); }
   if (!a) return;
   accounts.push(a); render();
@@ -3141,6 +3229,17 @@ async function finishLogin(res) {
     const grid = document.getElementById('grid');
     if (grid) grid.lastElementChild?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, 800);
+}
+
+// Reads back what is stored, so a mistyped password can be fixed without
+// signing in again. Starts hidden every time the modal opens.
+function peekPassword() {
+  const el = document.getElementById('in-password');
+  if (!el) return;
+  const shown = el.type !== 'password';
+  el.type = shown ? 'password' : 'text';
+  const btn = document.getElementById('pw-peek');
+  if (btn) btn.querySelector('.material-icons-round').textContent = shown ? 'visibility' : 'visibility_off';
 }
 
 function openEdit(id) {
@@ -3159,6 +3258,13 @@ function openEdit(id) {
   document.getElementById('in-nickname').value = editAcc.nickname || '';
   document.getElementById('in-tag').value = editAcc.tag || '';
   document.getElementById('in-description').value = editAcc.description || '';
+  // Decrypted for this edit only, and re-sealed on save; the store never keeps
+  // the plain text. Empty shows as "Not saved".
+  const pw = document.getElementById('in-password');
+  pw.value = editAcc.password || '';
+  pw.type = 'password';
+  const peek = document.getElementById('pw-peek');
+  if (peek) peek.querySelector('.material-icons-round').textContent = 'visibility';
   document.getElementById('in-target').value = editAcc.gameTarget || '';
   document.getElementById('in-ramlimit').value = Number(editAcc.ramLimitMb) > 0 ? editAcc.ramLimitMb : '';
   editPerfFill(editAcc);
@@ -3272,13 +3378,15 @@ async function saveEdit() {
   const target = document.getElementById('in-target').value.trim();
   const nickname = document.getElementById('in-nickname').value.trim();
   const description = document.getElementById('in-description').value.trim();
+  // Not trimmed: a password is kept exactly as typed, spaces and all.
+  const password = document.getElementById('in-password').value;
   const ramRaw = document.getElementById('in-ramlimit').value.trim();
   let ramLimitMb = ramRaw === '' ? 0 : parseInt(ramRaw, 10);
   if (!Number.isFinite(ramLimitMb) || ramLimitMb < 0) { toast('RAM limit must be a number of MB (or empty)', 'err'); return; }
   if (ramLimitMb > 0 && ramLimitMb < 512) ramLimitMb = 512;
   const ramChanged = (Number(editAcc.ramLimitMb) || 0) !== ramLimitMb;
   let updated;
-  try { updated = await api.updateAccount(id, { gameTarget: target, nickname, description, tag: normalizeTag(document.getElementById('in-tag').value), ...editPerfValues() }); }
+  try { updated = await api.updateAccount(id, { gameTarget: target, nickname, description, password, tag: normalizeTag(document.getElementById('in-tag').value), ...editPerfValues() }); }
   catch (e) { toast('Save failed: ' + (e?.message || e), 'err'); return; }
   // accounts_update answers null when the id no longer exists; claiming
   // "Saved" there hid that the edit went nowhere.
@@ -3329,6 +3437,21 @@ function confirmAction(message, onConfirm, confirmLabel = 'Delete') {
   openModal('m-confirm-delete');
 }
 
+// Everything the UI remembers about one account. The card's own delete and the
+// bulk strip both have to drop all of it, or a removed id keeps a slot in the
+// selection, a stale cookie badge, or a tracking entry for a card that is gone.
+function forgetAccountUi(id) {
+  _launchedIds.delete(id);
+  _sel.delete(id);
+  delete _cookieStatus[id];
+  delete _cookieCheckedAt[id];
+  delete _cookieCheckedWith[id];
+  delete _gameNameCache[id];
+  // Same for editAcc: saving it would target an id that no longer exists.
+  if (editAcc && editAcc.id === id) { editAcc = null; closeModal('m-edit'); }
+  forgetTrackingAccount(id);
+}
+
 async function removeAcc(id) {
   const a = accounts.find(x => x.id === id);
   if (!a) return;
@@ -3354,13 +3477,7 @@ async function removeAcc(id) {
     if (gone && accounts.length && !motionOff()) leaveAndShift(gone, grid, ':scope > .card, :scope > .card-add', 'card', { after: render });
     else render();
     // Drop per-account UI bookkeeping so nothing keeps referring to it.
-    _launchedIds.delete(id);
-    delete _cookieStatus[id];
-    delete _cookieCheckedAt[id];
-    delete _cookieCheckedWith[id];
-    delete _gameNameCache[id];
-    // Same for editAcc: saving it would target an id that no longer exists.
-    if (editAcc && editAcc.id === id) { editAcc = null; closeModal('m-edit'); }
+    forgetAccountUi(id);
     if (packages.some(p => (p.accountIds || []).includes(id))) {
       packages.forEach(p => { p.accountIds = (p.accountIds || []).filter(aid => aid !== id); });
       api.savePackages(packages);
@@ -3370,6 +3487,68 @@ async function removeAcc(id) {
     toast('Removed ' + a.username, 'err');
   });
 }
+// ── Bulk remove ─────────────────────────────────────────────────────────────
+// The selection strip's delete. One write for the whole list: removing them
+// through the card button rewrote accounts.json once per account, and one
+// rejected remove used to abandon the rest of the batch halfway.
+function askBulkRemove() {
+  const list = selVisible();
+  if (!list.length) { toast('Select some accounts first', 'err'); return; }
+  const running = list.filter(a => _launchedIds.has(a.id)).length;
+  const hidden = _sel.size - list.length;
+  const bits = [];
+  if (running) bits.push(running + ' running Roblox instance' + (running === 1 ? '' : 's') + ' will be closed');
+  // Bulk actions only touch what is counted, same rule as the export.
+  if (hidden) bits.push(hidden + ' selected but hidden ' + (hidden === 1 ? 'account stays' : 'accounts stay'));
+  const msg = 'Remove ' + list.length + ' selected account' + (list.length === 1 ? '' : 's') + '?'
+    + (bits.length ? ' ' + bits.join('; ') + '.' : '')
+    + ' This cannot be undone.';
+  confirmAction(msg, bulkRemoveNow, 'Remove');
+}
+
+async function bulkRemoveNow() {
+  const list = selVisible();
+  if (!list.length) return;
+  const ids = list.map(a => a.id);
+  const running = list.filter(a => _launchedIds.has(a.id));
+  // Closed first: once the account is gone nothing watches its pid, so a client
+  // left up would be unreachable to every control this app has.
+  if (running.length) {
+    await _runWithConcurrency(running, 4, async (a) => {
+      try { await api.killOneRoblox(a.id); } catch {}
+    });
+  }
+  let res = null, why = '';
+  try { res = await api.removeAccounts(ids); }
+  catch (e) { why = String((e && e.message) || e); }
+  if (!res) { toast('Could not remove them: ' + (why || 'unknown error'), 'err'); return; }
+  _dropAccountsFromUi((res.removed || []));
+  const stuck = (res.missing || []).length;
+  const n = (res.removed || []).length;
+  logEntry(stuck ? 'warn' : 'info', 'cookie',
+    `Removed ${n} account${n === 1 ? '' : 's'} from the selection`
+    + (running.length ? `, closed ${running.length} running client${running.length === 1 ? '' : 's'}` : '')
+    + (stuck ? `, ${stuck} were already gone` : ''), null);
+  toast(n ? 'Removed ' + n + ' account' + (n === 1 ? '' : 's') : 'Nothing was removed', n ? 'ok' : 'err');
+}
+
+// Takes ids out of every place the frontend keeps them: the list, the groups
+// that name them, the per-account caches and the counts on screen.
+function _dropAccountsFromUi(ids) {
+  const gone = new Set(ids);
+  if (!gone.size) return;
+  accounts = accounts.filter(a => !gone.has(a.id));
+  if (packages.some(p => (p.accountIds || []).some(id => gone.has(id)))) {
+    packages.forEach(p => { p.accountIds = (p.accountIds || []).filter(id => !gone.has(id)); });
+    api.savePackages(packages);
+    renderPackages();
+  }
+  gone.forEach(forgetAccountUi);
+  render();
+  const cnt = document.getElementById('stat-count');
+  if (cnt) cnt.textContent = String(accounts.length);
+}
+
 async function clearAll() {
   if (!accounts.length) return;
   const genCount = _genHistory.length;
@@ -3384,17 +3563,13 @@ async function clearAll() {
     if (runningCount) { try { await api.killAllRoblox(); } catch {} }
     // One failed remove used to abort the loop mid-way and skip the rest of
     // this handler, leaving the UI out of step with what was actually deleted.
-    const kept = [];
-    for (const a of accounts) {
-      try { await api.removeAccount(a.id); forgetTrackingAccount(a.id); }
-      catch { kept.push(a); }
-    }
-    const keptIds = new Set(kept.map(a => a.id));
-    accounts = kept; render(); document.getElementById('stat-count').textContent = String(kept.length);
+    let res = null;
+    const total = accounts.length;
+    try { res = await api.removeAccounts(accounts.map(a => a.id)); } catch {}
+    const removed = new Set((res && res.removed) || []);
+    const kept = accounts.filter(a => !removed.has(a.id));
+    _dropAccountsFromUi(Array.from(removed));
     _launchedIds.clear();
-    packages.forEach(p => { p.accountIds = (p.accountIds || []).filter(aid => keptIds.has(aid)); });
-    api.savePackages(packages);
-    renderPackages();
     // The generator history holds usernames, passwords and cookies of its own,
     // so "remove all saved accounts and sign-in data" has to take it too;
     // otherwise the most sensitive records survive the wipe.
@@ -3404,7 +3579,12 @@ async function clearAll() {
       genRenderHistory();
       try { await api.clearGenHistory(); } catch {}
     }
-    toast(kept.length ? ('Could not remove ' + kept.length + ' account' + (kept.length === 1 ? '' : 's')) : 'All accounts cleared', 'err');
+    const n = removed.size;
+    // Compared against the count taken before the drop: accounts has already
+    // shrunk by now, so a clean wipe would read as a partial failure.
+    logEntry(n === total ? 'info' : 'warn', 'cookie',
+      `Removed ${n} account${n === 1 ? '' : 's'}` + (kept.length ? `, ${kept.length} could not be removed` : ''));
+    toast(kept.length ? ('Could not remove ' + kept.length + ' account' + (kept.length === 1 ? '' : 's')) : 'All accounts cleared', kept.length ? 'err' : 'ok');
   });
 }
 
@@ -5344,7 +5524,10 @@ async function _genImportAccount(g) {
   if (g.username && g.password) {
     const r = await api.loginWithCredentials(g.username, g.password);
     if (r && r.success && r.cookie) {
-      return api.addAccount({ username: r.username || g.username, userId: r.userId || null, cookie: r.cookie, gameTarget: '', nickname: '' });
+      // The password is kept with the account, sealed like the cookie, so a
+      // Login list export carries it and the account survives the move to
+      // another PC.
+      return api.addAccount({ username: r.username || g.username, userId: r.userId || null, cookie: r.cookie, password: g.password, gameTarget: '', nickname: '' });
     }
     loginError = (r && r.error) || 'Login failed';
     if (loginError === LOGIN_WINDOW_CLOSED) return null; // the user backed out
@@ -5352,7 +5535,7 @@ async function _genImportAccount(g) {
   const cookie = normalizeCookie(g.cookie);
   if (cookie) {
     const res = await api.validateCookie(cookie);
-    if (res && res.ok) return api.addAccount({ username: res.username, userId: res.userId, cookie, gameTarget: '', nickname: '' });
+    if (res && res.ok) return api.addAccount({ username: res.username, userId: res.userId, cookie, password: g.password || '', gameTarget: '', nickname: '' });
     if (!loginError) loginError = (res && res.reason) || 'Cookie invalid or expired';
   }
   throw new Error(loginError || 'No password or cookie available for this account');
@@ -5444,6 +5627,108 @@ function forgetTrackingAccount(id) {
   if (changed) api.saveSettings({ trackingRegions: settings.trackingRegions, trackingTimedIds: settings.trackingTimedIds });
 }
 
+// ---- whole-screen mode ----
+function getTrackingScreenScope() {
+  const s = settings.trackingScreenScope;
+  return s === 'each' || s === 'primary' ? s : 'all';
+}
+function getTrackingScreenAuto() { return !!settings.trackingScreenAuto; }
+
+function saveTrackingScreenScope() {
+  const sel = document.getElementById('tracking-screen-scope');
+  if (!sel) return;
+  settings.trackingScreenScope = sel.value;
+  api.saveSettings({ trackingScreenScope: sel.value });
+  paintScreenInfo(_screenInfo);
+}
+
+function toggleTimedTrackingScreen() {
+  const box = document.getElementById('tracking-screen-auto');
+  const on = !!(box && box.checked);
+  settings.trackingScreenAuto = on;
+  api.saveSettings({ trackingScreenAuto: on });
+  startTrackingLoop();
+  toast(on ? 'Timed whole-screen capture on' : 'Timed whole-screen capture off', 'ok');
+}
+
+// The helper is what knows how many monitors this PC really has, so the sizes
+// are read from it rather than from the screen the app happens to be drawn on.
+// Asked once: the answer is about the machine, and re-asking it on every visit
+// would wake the native helper for a line of text.
+let _screenInfo = null;
+async function loadScreenInfo(force) {
+  const el = document.getElementById('tracking-screen-info');
+  if (!el) return;
+  if (!force && _screenInfo && _screenInfo.ok) { paintScreenInfo(_screenInfo); return; }
+  try { _screenInfo = await api.trackingScreenInfo(); } catch { _screenInfo = null; }
+  paintScreenInfo(_screenInfo);
+}
+
+function paintScreenInfo(info) {
+  const el = document.getElementById('tracking-screen-info');
+  if (!el) return;
+  if (!info || !info.ok) {
+    el.textContent = (info && info.error) || 'Could not read the displays on this PC.';
+    return;
+  }
+  const sizes = (info.monitors || []).map(m => m.w + 'x' + m.h + (m.primary ? ' (primary)' : '')).join(' + ');
+  const b = info.bounds || {};
+  const scope = getTrackingScreenScope();
+  const sending = scope === 'all' ? (b.w ? 'Sends one ' + b.w + 'x' + b.h + ' image.' : '')
+    : scope === 'primary' ? 'Sends the primary monitor only.'
+    : 'Sends ' + (info.count || 0) + ' image' + (info.count === 1 ? '' : 's') + '.';
+  el.textContent = (info.count || 0) + ' display' + (info.count === 1 ? '' : 's')
+    + (sizes ? ' · ' + sizes : '') + (sending ? ' · ' + sending : '');
+}
+
+function trackingWebhookOrWarn() {
+  const url = getTrackingWebhookUrl();
+  if (!url) toast('Set a webhook URL first', 'err');
+  return url || null;
+}
+
+async function sendScreenNow() {
+  const url = trackingWebhookOrWarn();
+  if (!url) return;
+  const btn = document.getElementById('btn-send-screen');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.trackingSendScreen(url, getTrackingScreenScope());
+    if (res && res.ok) toast('Sent ' + res.sent + ' screen' + (res.sent === 1 ? '' : 's'), 'ok');
+    else toast((res && res.error) || 'Could not capture the screen', 'err');
+  } catch (e) {
+    toast((e && e.message) || 'Could not capture the screen', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// Every running window, each with its own outlined spots, in one message.
+async function sendWindowsNow() {
+  const url = trackingWebhookOrWarn();
+  if (!url) return;
+  const list = accounts.filter(a => _launchedIds.has(a.id)).map(a => ({
+    id: a.id,
+    label: a.nickname || a.username || a.id,
+    regions: getTrackingRegions(a.id),
+  }));
+  if (!list.length) { toast('No Roblox window is running', 'err'); return; }
+  const btn = document.getElementById('btn-send-windows');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api.trackingSendWindows(url, list);
+    if (res && res.ok) {
+      const skipped = (res.skipped || []).length;
+      toast('Sent ' + res.sent + ' window' + (res.sent === 1 ? '' : 's')
+        + (skipped ? ' · ' + skipped + ' could not be captured' : ''), skipped ? 'err' : 'ok');
+    } else toast((res && res.error) || 'Capture failed', 'err');
+  } catch (e) {
+    toast((e && e.message) || 'Capture failed', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 function renderTrackingPage() {
   const urlInput = document.getElementById('tracking-webhook-url');
   if (urlInput) urlInput.value = getTrackingWebhookUrl();
@@ -5452,6 +5737,12 @@ function renderTrackingPage() {
   if (interval) interval.value = intervalSec;
   const intervalVal = document.getElementById('tracking-interval-val');
   if (intervalVal) intervalVal.textContent = formatTrackingInterval(intervalSec);
+
+  const scopeSel = document.getElementById('tracking-screen-scope');
+  if (scopeSel) scopeSel.value = getTrackingScreenScope();
+  const autoBox = document.getElementById('tracking-screen-auto');
+  if (autoBox) autoBox.checked = getTrackingScreenAuto();
+  loadScreenInfo();
 
   const container = document.getElementById('tracking-accounts');
   if (!container) return;
@@ -5523,7 +5814,10 @@ let _trackingRunning = false;
 function startTrackingLoop() {
   if (_trackingTimer) clearInterval(_trackingTimer);
   _trackingTimer = null;
-  if (!getTrackingTimedIds().size || !getTrackingWebhookUrl()) return;
+  if (!getTrackingWebhookUrl()) return;
+  // The screen on Auto is enough to arm the timer on its own; no account has to
+  // be ticked for a whole-desktop capture to run.
+  if (!getTrackingTimedIds().size && !getTrackingScreenAuto()) return;
   _trackingTimer = setInterval(captureTimedTracking, getTrackingIntervalSec() * 1000);
 }
 
@@ -5538,6 +5832,9 @@ async function captureTimedTracking() {
       const a = accounts.find(x => x.id === id);
       if (!a) continue;
       try { await api.trackingCaptureAndSend(id, a.nickname || a.username || id, webhookUrl, getTrackingRegions(id)); } catch {}
+    }
+    if (getTrackingScreenAuto()) {
+      try { await api.trackingSendScreen(webhookUrl, getTrackingScreenScope()); } catch {}
     }
   } finally {
     _trackingRunning = false;

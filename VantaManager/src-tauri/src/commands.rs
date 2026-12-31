@@ -202,16 +202,47 @@ pub fn accounts_load(state: State<AppState>) -> Vec<Value> {
 
 #[tauri::command]
 pub fn accounts_add(state: State<AppState>, account: Map<String, Value>) -> Result<Value, String> {
-    let mut a = account;
+    let a = stamp_new(account);
+    storage::update_accounts(&state, |list| list.push(a.clone()))?;
+    Ok(a)
+}
+
+/// An import of a whole list in one write. `accounts_add` per line re-read and
+/// rewrote accounts.json once per account, so a few hundred logins cost as many
+/// full passes over the store for the same end state.
+#[tauri::command]
+pub fn accounts_add_many(
+    state: State<AppState>,
+    accounts: Vec<Map<String, Value>>,
+) -> Result<Vec<Value>, String> {
+    let created: Vec<Value> = accounts.into_iter().map(stamp_new).collect();
+    let reply = created.clone();
+    storage::update_accounts(&state, |list| list.extend(created))?;
+    Ok(reply)
+}
+
+/// The fields every stored account carries, whatever the caller supplied.
+fn stamp_new(mut a: Map<String, Value>) -> Value {
     a.insert("id".into(), Value::String(uuid::Uuid::new_v4().to_string()));
     a.insert(
         "createdAt".into(),
         Value::String(chrono::Utc::now().to_rfc3339()),
     );
     a.insert("lastUsed".into(), Value::Null);
-    let a = Value::Object(a);
-    storage::update_accounts(&state, |list| list.push(a.clone()))?;
-    Ok(a)
+    Value::Object(a)
+}
+
+/// Abandons a launch in flight for `id` and drops the bookkeeping that keeps a
+/// removed account looked at: an instance left running afterwards is orphaned,
+/// still open but nothing Kill Roblox can see or close.
+fn forget_account_tracking(state: &AppState, id: &str) {
+    // Cancelled rather than waited for, so a mass-launch held behind
+    // launch_lock does not go on spawning an account that is already gone.
+    crate::native::cancel_launch(state, id);
+    state.account_pids.lock().unwrap().remove(id);
+    state.watched_accounts.lock().unwrap().remove(id);
+    state.miss_counts.lock().unwrap().remove(id);
+    state.auto_relaunch_history.lock().unwrap().remove(id);
 }
 
 #[tauri::command]
@@ -219,17 +250,34 @@ pub fn accounts_remove(state: State<AppState>, id: String) -> Result<bool, Strin
     storage::update_accounts(&state, |list| {
         list.retain(|a| account_id(a) != Some(id.as_str()))
     })?;
-    // Signal any launch already in flight (or still queued behind
-    // launch_lock, which a mass-launch can hold for many seconds) to abandon
-    // itself, so deleting an account stops a launch that is mid-flight rather
-    // than letting it finish and spawn the removed account.
-    crate::native::cancel_launch(&state, &id);
-    // Drop bookkeeping so watch_tick stops polling a removed account.
-    state.account_pids.lock().unwrap().remove(&id);
-    state.watched_accounts.lock().unwrap().remove(&id);
-    state.miss_counts.lock().unwrap().remove(&id);
-    state.auto_relaunch_history.lock().unwrap().remove(&id);
+    forget_account_tracking(&state, &id);
     Ok(true)
+}
+
+/// Removes a whole selection in one write, and answers with what was actually
+/// gone: an id deleted by another window between the selection and this call is
+/// reported rather than counted as removed.
+#[tauri::command]
+pub fn accounts_remove_many(state: State<AppState>, ids: Vec<String>) -> Result<Value, String> {
+    let wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let removed = storage::update_accounts(&state, |list| {
+        let gone: Vec<String> = list
+            .iter()
+            .filter(|a| account_id(a).is_some_and(|id| wanted.contains(id)))
+            .filter_map(account_id)
+            .map(str::to_owned)
+            .collect();
+        list.retain(|a| !account_id(a).is_some_and(|id| wanted.contains(id)));
+        gone
+    })?;
+    for id in &removed {
+        forget_account_tracking(&state, id);
+    }
+    let missing: Vec<&String> = ids
+        .iter()
+        .filter(|id| !removed.iter().any(|r| r == *id))
+        .collect();
+    Ok(json!({ "removed": removed, "missing": missing }))
 }
 
 #[tauri::command]
@@ -318,7 +366,16 @@ fn export_cookies(state: &AppState, ids: &[String], format: &str) -> Value {
             // unreadable cookie rather than the whole account.
             cookie.clear();
         }
-        let password = passwords.get(&user.to_lowercase()).cloned().unwrap_or_default();
+        // The account's own password wins; the generator history is the older
+        // place this PC kept one, for accounts added before it had the field.
+        let password = {
+            let stored = info.password.trim().to_owned();
+            if stored.is_empty() {
+                passwords.get(&user.to_lowercase()).cloned().unwrap_or_default()
+            } else {
+                stored
+            }
+        };
         if cookie.is_empty() && password.is_empty() {
             skipped.push(json!({
                 "username": name,
@@ -1124,6 +1181,84 @@ pub async fn tracking_capture_and_send(
     ))
 }
 
+/// What the screen modes will actually capture, so the UI can name the monitors
+/// ("1920x1080 + 2560x1440") instead of promising a picture it hasn't checked.
+#[tauri::command]
+pub async fn tracking_screen_info(app: AppHandle, state: State<'_, AppState>) -> Result<Value, ()> {
+    Ok(match crate::tracking::screen_info(&app, &state).await {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+}
+
+/// Whole-desktop shot(s) to the webhook. `scope` is "all" | "each" | "primary".
+#[tauri::command]
+pub async fn tracking_send_screen(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    webhook_url: String,
+    scope: String,
+) -> Result<Value, ()> {
+    Ok(
+        match crate::tracking::send_screen(
+            &app,
+            &state,
+            &webhook_url,
+            crate::tracking::scope_from_str(&scope),
+        )
+        .await
+        {
+            Ok(sent) => json!({ "ok": true, "sent": sent }),
+            // Timed sends have no window in front of them, so a failure that
+            // only lands in a toast is a failure nobody sees.
+            Err(e) => {
+                crate::native::emit_log(&app, "warn", "webhook", &format!("Whole-screen send failed: {e}"), None);
+                json!({ "ok": false, "error": e })
+            }
+        },
+    )
+}
+
+/// Several Roblox windows in one webhook message, each with its own outlined
+/// spots. [{ "id", "label", "regions": [{x,y,w,h}] }]
+#[tauri::command]
+pub async fn tracking_send_windows(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    webhook_url: String,
+    shots: Option<Vec<Value>>,
+) -> Result<Value, ()> {
+    let list: Vec<(String, String, Vec<(f64, f64, f64, f64)>)> = shots
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|s| {
+            let id = s.get("id")?.as_str()?.to_owned();
+            let label = s
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let label = if label.is_empty() { id.clone() } else { label };
+            let regions = s
+                .get("regions")
+                .and_then(Value::as_array)
+                .map(|rows| rows.iter().filter_map(parse_region).collect())
+                .unwrap_or_default();
+            Some((id, label, regions))
+        })
+        .collect();
+    if list.is_empty() {
+        return Ok(json!({ "ok": false, "error": "No running Roblox window to capture." }));
+    }
+    Ok(match crate::tracking::send_windows(&app, &state, &webhook_url, &list).await {
+        // "sent" counts windows that made it into the message, not attachments:
+        // one account with three outlined spots is still one window.
+        Ok(skipped) => json!({ "ok": true, "sent": list.len() - skipped.len(), "skipped": skipped }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+}
+
 // Full reset from the lock screen; stops the helper first and waits for it
 // to actually exit (it holds its own exe file open, which would otherwise
 // make deleting the folder fail on Windows), wipes the entire app-data
@@ -1520,10 +1655,11 @@ mod tests {
 
     #[test]
     fn account_info_reads_known_fields() {
-        let a = json!({"id":"1","username":"bob","userId":"9","cookie":"c","gameTarget":"123"});
+        let a = json!({"id":"1","username":"bob","userId":"9","cookie":"c","password":"pw","gameTarget":"123"});
         let info = AccountInfo::from_value(&a);
         assert_eq!(info.display("1"), "bob");
         assert_eq!(info.user_id.as_deref(), Some("9"));
+        assert_eq!(info.password, "pw");
         assert_eq!(info.game_target, "123");
         assert_eq!(AccountInfo::default().display("fallback"), "fallback");
     }

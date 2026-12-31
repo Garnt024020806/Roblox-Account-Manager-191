@@ -121,6 +121,7 @@ window.DEFAULT_THEME = 'dark';
           <span class="bulk-sep" aria-hidden="true"></span>
           <button class="btn btn-out bulk-btn" onclick="askBulkPerf()"><span class="material-icons-round bulk-ico">tune</span>Set performance</button>
           <button class="btn btn-out bulk-btn" onclick="askExportCookies()"><span class="material-icons-round bulk-ico">download</span>Export cookies</button>
+          <button class="btn btn-out bulk-btn bulk-del" onclick="askBulkRemove()"><span class="material-icons-round bulk-ico">delete</span>Remove</button>
           <button class="btn btn-ghost bulk-btn bulk-push" onclick="selectVisible()">Select all</button>
           <button class="bulk-x" onclick="clearSel()" aria-label="Clear selection" title="Clear selection (Esc)"><span class="material-icons-round">close</span></button>
         </div>
@@ -400,10 +401,11 @@ window.DEFAULT_THEME = 'dark';
         <div class="ph">
           <div>
             <div class="ph-title">Tracking</div>
-            <div class="ph-sub">Automated screenshots sent to a Discord webhook</div>
+            <div class="ph-sub">Roblox window and whole-screen captures sent to a Discord webhook</div>
           </div>
         </div>
         <div class="sw split-layout">
+          <div class="split-col">
           <div class="sc">
             <div class="sc-head">Webhook</div>
             <div class="sr" style="flex-direction:column;align-items:stretch;gap:8px">
@@ -422,6 +424,39 @@ window.DEFAULT_THEME = 'dark';
                 <span class="fps-val-label" id="tracking-interval-val" style="min-width:60px">5 min</span>
               </div>
             </div>
+          </div>
+          <div class="sc">
+            <div class="sc-head">Screen</div>
+            <div class="sr" style="flex-direction:column;align-items:stretch;gap:8px">
+              <div class="sr-left">
+                <div class="sr-label">What to shoot</div>
+                <div class="sr-desc">A whole-screen shot is what the monitors show, so a hidden or minimized Roblox window is not in it. For one account's window on its own, use Capture beside that account.</div>
+              </div>
+              <select id="tracking-screen-scope" class="field-select" onchange="saveTrackingScreenScope()">
+                <option value="all">Whole screen - all monitors in one image</option>
+                <option value="each">Each monitor - one image per screen</option>
+                <option value="primary">Primary monitor only</option>
+              </select>
+              <div class="sr-desc" id="tracking-screen-info">Reading the displays on this PC…</div>
+            </div>
+            <div class="sr">
+              <div class="sr-left">
+                <div class="sr-label">Timed</div>
+                <div class="sr-desc">Sends the screen at the interval above, alongside the accounts on Auto.</div>
+              </div>
+              <label class="strip-afk">Auto<span class="toggle"><input type="checkbox" id="tracking-screen-auto" onchange="toggleTimedTrackingScreen()"/><span class="toggle-trk"></span></span></label>
+            </div>
+            <div class="sr">
+              <div class="sr-left">
+                <div class="sr-label">Send now</div>
+                <div class="sr-desc">One webhook message per button. Windows uses each account's outlined spots.</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0">
+                <button class="btn btn-ghost" id="btn-send-screen" onclick="sendScreenNow()"><span class="material-icons-round" style="font-size:15px">desktop_windows</span>Screen</button>
+                <button class="btn btn-ghost" id="btn-send-windows" onclick="sendWindowsNow()"><span class="material-icons-round" style="font-size:15px">crop_square</span>Windows</button>
+              </div>
+            </div>
+          </div>
           </div>
           <div class="sc tracking-accounts-sc">
             <div class="sc-head">Accounts</div>
@@ -969,7 +1004,7 @@ window.DEFAULT_THEME = 'dark';
       <div class="xp-opts">
         <label class="xp-opt"><input type="radio" name="xp-format" value="cookies" checked onchange="xpHint()"/><span><b>Cookie per line</b><i>Nothing else in the file, so it pastes straight back into Add account.</i></span></label>
         <label class="xp-opt"><input type="radio" name="xp-format" value="netscape" onchange="xpHint()"/><span><b>cookies.txt</b><i>Netscape rows for .roblox.com, for tools that import that shape.</i></span></label>
-        <label class="xp-opt"><input type="radio" name="xp-format" value="logins" onchange="xpHint()"/><span><b>Login list</b><i><code>username:password:cookie</code> - the shape Add account &gt; Paste a list reads back. A password is included only for accounts this PC generated and can still open, so those lines read <code>username:cookie</code>.</i></span></label>
+        <label class="xp-opt"><input type="radio" name="xp-format" value="logins" onchange="xpHint()"/><span><b>Login list</b><i><code>username:password:cookie</code> - the shape Add account &gt; Paste a list reads back. Carries the password each account was added with; a line reads <code>username:cookie</code> when none was kept.</i></span></label>
       </div>
       <div class="xp-path">Saves as <code id="xp-stem">cookies-&lt;time&gt;.txt</code> in<br/><code id="xp-dir">…</code></div>
       <div class="xp-warn"><span class="material-icons-round">warning_amber</span><span>Plain text, saved with owner-only permissions so other accounts on this PC cannot read it - anything running as your Windows user still can, and it stays on disk after the app closes. Deleting it is on you.</span></div>
@@ -1086,7 +1121,7 @@ window.DEFAULT_THEME = 'dark';
   <div class="modal" onclick="event.stopPropagation()" style="width:500px">
     <button class="modal-x" onclick="cancelLogin()" aria-label="Close">&times;</button>
     <div class="modal-title">Add an account</div>
-    <div class="modal-sub">Cookies are encrypted and stay on this PC.</div>
+    <div class="modal-sub">Cookies and passwords are encrypted and stay on this PC.</div>
     <div class="gv-seg login-tabs" id="login-tabs">
       <button data-panel="choose" onclick="backToChoose()">Sign in with Roblox</button>
       <button data-panel="creds" onclick="showCredsPanel()">Password</button>
@@ -1099,7 +1134,7 @@ window.DEFAULT_THEME = 'dark';
     </div>
     <!-- Step 2c: username & password -->
     <div id="login-panel-creds" style="display:none">
-      <p class="login-lead">Signs in on Roblox for you. Your password is only used for this and isn't saved.</p>
+      <p class="login-lead">Signs in on Roblox for you. The password is then saved with the account, encrypted on this PC, so a Login list export carries it too.</p>
       <div class="field" style="margin-bottom:8px">
         <input type="text" id="creds-username" placeholder="Username" aria-label="Roblox username" onkeydown="if(event.key==='Enter')document.getElementById('creds-password').focus()"/>
       </div>
@@ -1133,14 +1168,16 @@ window.DEFAULT_THEME = 'dark';
     </div>
     <!-- Step 2d: a pasted username:password[:cookie] list -->
     <div id="login-panel-list" style="display:none">
-      <p class="login-lead">One account per line: <code>username:password</code>, or <code>username:password:cookie</code> when the list carries one too. Each line signs in on Roblox in turn, so a long list takes a while; passwords are not saved.</p>
-      <div class="field" style="margin-bottom:4px">
+      <p class="login-lead">One account per line: <code>username:password</code>, or <code>username:password:cookie</code> when the list carries one too - the same shape an Export cookies &gt; Login list file writes back.</p>
+      <div class="field" style="margin-bottom:10px">
         <textarea id="login-list-input" rows="6" spellcheck="false" autocomplete="off"
           placeholder="BEESWARM_498765320:hunter2&#10;lion007991:hunter2:_|WARNING:-DO-NOT-SHARE-THIS..."
           aria-label="One username and password per line, cookie optional"
           style="font-family:'JetBrains Mono',monospace;font-size:var(--fs-xs);word-break:break-all;resize:vertical"></textarea>
       </div>
-      <div style="font-size:var(--fs-xs);color:var(--t3)">A password containing a colon is fine - the cookie is read from the end of the line.</div>
+      <label class="xp-opt" style="margin-bottom:8px"><input type="checkbox" id="list-as-saved" onchange="paintListMode()"/><span><b>Add without signing in</b><i>Stores each line exactly as pasted, so a list carried from another PC lands whole. Its cookies were sealed on that machine and stay unreadable here until they are re-used, but the passwords and usernames survive the move.</i></span></label>
+      <div class="field-hint" id="list-mode-hint"></div>
+      <div style="font-size:var(--fs-xs);color:var(--t3)">A password containing a colon is fine - the cookie is read from the end of the line. <button type="button" class="file-link" onclick="document.getElementById('list-file').click()">Load a .txt file</button><input type="file" id="list-file" accept=".txt,.csv,text/plain" style="display:none" onchange="loadListFile(this)" /></div>
     </div>
     <div class="mst hidden" id="login-status"></div>
     <div class="modal-actions">
@@ -1213,6 +1250,14 @@ window.DEFAULT_THEME = 'dark';
       <div class="field">
         <label for="in-description">Description</label>
         <textarea id="in-description" placeholder="Personal note..."></textarea>
+      </div>
+      <div class="field">
+        <label for="in-password">Password</label>
+        <div style="display:flex;gap:8px;align-items:stretch">
+          <input type="password" id="in-password" placeholder="Not saved" autocomplete="off" style="flex:1;min-width:0" />
+          <button type="button" class="btn btn-ghost" id="pw-peek" style="flex-shrink:0;padding:0 12px" onclick="peekPassword()"><span class="material-icons-round" style="font-size:15px">visibility</span></button>
+        </div>
+        <div class="field-hint" id="pw-hint">Kept encrypted on this PC so an export can carry it to another one. Empty clears it - except a password this PC cannot read, which stays until you type over it.</div>
       </div>
     </div>
     <div id="edit-panel-launch" style="display:none">

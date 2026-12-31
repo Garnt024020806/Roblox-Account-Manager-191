@@ -49,6 +49,14 @@
 //   antiafk|<sec>[|<vk>]          -> effective deadline, or off when sec <= 0
 //   capture|<pid>[|x|y|w|h]       -> base64 PNG; x/y/w/h are 0-1 fractions
 //                                    with '.' decimals
+//   monitors                      -> "x,y,w,h,primary" per monitor, ';' between
+//                                    them, physical pixels, left-most first
+//   screenbounds                  -> "x,y,w,h" of the whole virtual desktop
+//   screencap|<x>|<y>|<w>|<h>[|jpg|<quality>]
+//                                 -> base64 image of that part of the desktop as
+//                                    shown; a hidden or minimized window is not
+//                                    in it. JPEG at that quality (default 85)
+//                                    when asked, PNG otherwise
 //   preview|<pid>|<maxW>|<quality> -> base64 JPEG of the game picture, at most
 //                                    maxW wide; never focuses or restores the
 //                                    window. MIN (minimized) or BLANK (the window
@@ -308,6 +316,9 @@ internal static class Daemon
                 case "watch":        HandleWatch(id, p); break;
                 case "antiafk":      HandleAntiAfk(id, p); break;
                 case "capture":      HandleCapture(id, p); break;
+                case "monitors":     Protocol.Reply(id, DesktopCapture.Monitors()); break;
+                case "screenbounds": Protocol.Reply(id, DesktopCapture.VirtualBounds()); break;
+                case "screencap":    HandleScreenCap(id, p); break;
                 case "preview":      HandlePreview(id, p); break;
                 case "tile":         HandleTile(id, p); break;
                 case "winmode":      HandleWinMode(id, p); break;
@@ -599,6 +610,29 @@ internal static class Daemon
             && Protocol.TryParseDouble(p[5], out w) && Protocol.TryParseDouble(p[6], out h);
         if (!crop) { x = 0; y = 0; w = 1; h = 1; }
         Protocol.Reply(id, WindowCapture.CaptureBase64(pid, crop, x, y, w, h));
+    }
+
+    // "screencap|<x>|<y>|<w>|<h>[|jpg|<quality>]" -- physical pixels, taken from
+    // the "monitors"/"screenbounds" reply. PNG unless the caller asks for JPEG,
+    // because a desktop PNG is megabytes and Discord refuses oversized uploads
+    // instead of shrinking them.
+    static void HandleScreenCap(string id, string[] p)
+    {
+        int x, y, w, h;
+        if (!Protocol.TryParseInt(Protocol.Arg(p, 2), out x)
+            || !Protocol.TryParseInt(Protocol.Arg(p, 3), out y)
+            || !Protocol.TryParseInt(Protocol.Arg(p, 4), out w)
+            || !Protocol.TryParseInt(Protocol.Arg(p, 5), out h))
+        {
+            Protocol.Fail(id, "Invalid screen area");
+            return;
+        }
+        string fmt = Protocol.Arg(p, 6);
+        bool jpeg = fmt != null && fmt.Trim().ToLowerInvariant() == "jpg";
+        int quality;
+        if (!Protocol.TryParseInt(Protocol.Arg(p, 7), out quality)) quality = 85;
+        quality = Math.Max(5, Math.Min(quality, 95));
+        Protocol.Reply(id, DesktopCapture.CaptureBase64(x, y, w, h, jpeg, quality));
     }
 }
 
@@ -2700,4 +2734,120 @@ internal static class WindowCapture
 
     static double Fraction(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
     static int Clamp(int v, int min, int max) { return v < min ? min : (v > max ? max : v); }
+}
+
+// ── Desktop capture ─────────────────────────────────────────────────────────
+// A picture of the monitors themselves, for the webhook's whole-screen mode.
+// The opposite contract from WindowCapture: that one asks a window to draw
+// itself so it works even when hidden behind other windows or minimized, while
+// this one copies what the display actually shows -- so a hidden Roblox client
+// is simply not in it, and nothing is ever focused, restored or revealed.
+//
+// JPEG by default. A 4K desktop PNG is several megabytes, and Discord rejects an
+// attachment over its limit rather than shrinking it, so a screen that was
+// perfectly fine to capture fails to arrive.
+internal static class DesktopCapture
+{
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MONITORINFO
+    {
+        public int cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public int dwFlags;
+    }
+
+    delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdc, ref RECT clip, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc cb, IntPtr data);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+
+    const int MONITOR_PRIMARYFLAG = 1;
+    const int SM_XVIRTUALSCREEN = 76, SM_YVIRTUALSCREEN = 77;
+    const int SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
+    // Above this a rect is garbage, not a display; matches WindowCapture's guard.
+    const int MaxSide = 16384;
+
+    /// "x,y,w,h,primary" per monitor, ';' between them, left-most first so the
+    /// order is how the screens sit on the desk rather than the driver's index.
+    /// Physical pixels: the daemon sets per-monitor-v2 DPI awareness at startup.
+    public static string Monitors()
+    {
+        var rects = new List<int[]>();
+        // Held in a local for the duration of the call, which roots it while
+        // user32 is calling back into it.
+        MonitorEnumProc collect = delegate(IntPtr hMonitor, IntPtr hdc, ref RECT clip, IntPtr data)
+        {
+            MONITORINFO mi = new MONITORINFO();
+            mi.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfo(hMonitor, ref mi)) return true;
+            RECT r = mi.rcMonitor;
+            rects.Add(new int[] { r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top,
+                                  (mi.dwFlags & MONITOR_PRIMARYFLAG) != 0 ? 1 : 0 });
+            return true;
+        };
+        if (!EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, collect, IntPtr.Zero) || rects.Count == 0)
+            throw new Exception("Could not read the displays on this PC");
+
+        rects.Sort(delegate(int[] a, int[] b)
+        {
+            return a[0] != b[0] ? a[0].CompareTo(b[0]) : a[1].CompareTo(b[1]);
+        });
+        var parts = new List<string>();
+        foreach (int[] r in rects)
+            parts.Add(r[0] + "," + r[1] + "," + r[2] + "," + r[3] + "," + r[4]);
+        return string.Join(";", parts.ToArray());
+    }
+
+    /// The rectangle every monitor sits inside. Unevenly stacked screens leave
+    /// black bands in it, which is what the desk actually looks like.
+    public static string VirtualBounds()
+    {
+        int x = GetSystemMetrics(SM_XVIRTUALSCREEN), y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int w = GetSystemMetrics(SM_CXVIRTUALSCREEN), h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (w <= 0 || h <= 0) throw new Exception("Could not read the screen size on this PC");
+        return x + "," + y + "," + w + "," + h;
+    }
+
+    public static string CaptureBase64(int x, int y, int w, int h, bool jpeg, int quality)
+    {
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        // Clamped against the virtual desktop rather than rejected: a monitor
+        // unplugged since the last "monitors" call should cost one black edge,
+        // not the whole screenshot.
+        if (x < vx) { w -= vx - x; x = vx; }
+        if (y < vy) { h -= vy - y; y = vy; }
+        if (w > vw - (x - vx)) w = vw - (x - vx);
+        if (h > vh - (y - vy)) h = vh - (y - vy);
+        if (w <= 0 || h <= 0) throw new Exception("That part of the screen is no longer there");
+        if (w > MaxSide || h > MaxSide) throw new Exception("Screen area too large to capture");
+
+        using (var bmp = new Bitmap(w, h, PixelFormat.Format24bppRgb))
+        {
+            using (var g = Graphics.FromImage(bmp))
+                g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+            using (var ms = new MemoryStream())
+            {
+                if (jpeg)
+                {
+                    ImageCodecInfo codec = null;
+                    foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
+                        if (c.MimeType == "image/jpeg") { codec = c; break; }
+                    if (codec == null) throw new Exception("No JPEG encoder");
+                    using (var options = new EncoderParameters(1))
+                    {
+                        options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                        bmp.Save(ms, codec, options);
+                    }
+                }
+                else
+                {
+                    bmp.Save(ms, ImageFormat.Png);
+                }
+                return Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+            }
+        }
+    }
 }
