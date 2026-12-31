@@ -47,8 +47,11 @@
 //   volume|<0-100>                -> number of audio sessions changed
 //   watch|<ms>                    -> ok (0 stops the watcher, minimum 250)
 //   antiafk|<sec>[|<vk>]          -> effective deadline, or off when sec <= 0
-//   capture|<pid>[|x|y|w|h]       -> base64 PNG; x/y/w/h are 0-1 fractions
-//                                    with '.' decimals
+//   capture|<pid>[|x|y|w|h[|jpg|<quality>]]
+//                                 -> base64 PNG; x/y/w/h are 0-1 fractions
+//                                    with '.' decimals. JPEG at that quality
+//                                    (default 85) only when the caller is trying
+//                                    to fit a size limit; needs the fractions.
 //   monitors                      -> "x,y,w,h,primary" per monitor, ';' between
 //                                    them, physical pixels, left-most first
 //   screenbounds                  -> "x,y,w,h" of the whole virtual desktop
@@ -596,6 +599,18 @@ internal static class Daemon
         Protocol.Reply(id, placed.ToString(CultureInfo.InvariantCulture));
     }
 
+    // "<fmt>|<quality>" tail read from <at>, which differs by one between the two
+    // commands because "capture" carries a pid before its geometry. PNG unless the
+    // caller says jpg - the preview and tracking paths depend on that default.
+    // The tail needs the geometry form ("pid|x|y|w|h" / "x|y|w|h"), not a bare pid.
+    static bool WantJpeg(string[] p, int at, out int quality)
+    {
+        string fmt = Protocol.Arg(p, at);
+        int q;
+        quality = Protocol.TryParseInt(Protocol.Arg(p, at + 1), out q) ? ImageEncoder.ClampQuality(q) : 85;
+        return fmt != null && fmt.Trim().ToLowerInvariant() == "jpg";
+    }
+
     static void HandleCapture(string id, string[] p)
     {
         int pid;
@@ -609,7 +624,10 @@ internal static class Daemon
             && Protocol.TryParseDouble(p[3], out x) && Protocol.TryParseDouble(p[4], out y)
             && Protocol.TryParseDouble(p[5], out w) && Protocol.TryParseDouble(p[6], out h);
         if (!crop) { x = 0; y = 0; w = 1; h = 1; }
-        Protocol.Reply(id, WindowCapture.CaptureBase64(pid, crop, x, y, w, h));
+        // Fractions 0,0,1,1 map onto the whole window in CaptureArea, so the
+        // cropped and uncropped forms ask for the same rectangle here.
+        int quality;
+        Protocol.Reply(id, WindowCapture.CaptureBase64(pid, crop, x, y, w, h, WantJpeg(p, 7, out quality), quality));
     }
 
     // "screencap|<x>|<y>|<w>|<h>[|jpg|<quality>]" -- physical pixels, taken from
@@ -627,11 +645,8 @@ internal static class Daemon
             Protocol.Fail(id, "Invalid screen area");
             return;
         }
-        string fmt = Protocol.Arg(p, 6);
-        bool jpeg = fmt != null && fmt.Trim().ToLowerInvariant() == "jpg";
         int quality;
-        if (!Protocol.TryParseInt(Protocol.Arg(p, 7), out quality)) quality = 85;
-        quality = Math.Max(5, Math.Min(quality, 95));
+        bool jpeg = WantJpeg(p, 6, out quality);
         Protocol.Reply(id, DesktopCapture.CaptureBase64(x, y, w, h, jpeg, quality));
     }
 }
@@ -2503,19 +2518,50 @@ internal static class WindowPreview
                     g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBilinear;
                     g.DrawImage(whole, new Rectangle(0, 0, tw, th), area, GraphicsUnit.Pixel);
                 }
-                ImageCodecInfo jpeg = null;
-                foreach (ImageCodecInfo codec in ImageCodecInfo.GetImageEncoders())
-                    if (codec.MimeType == "image/jpeg") { jpeg = codec; break; }
-                if (jpeg == null) throw new Exception("No JPEG encoder");
-                using (var ms = new MemoryStream())
-                using (var options = new EncoderParameters(1))
-                {
-                    options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                    small.Save(ms, jpeg, options);
-                    return Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
-                }
+                return ImageEncoder.Base64(small, true, quality);
             }
         }
+    }
+}
+
+// ── Image encoding ──────────────────────────────────────────────────────────
+// Both capture paths hand the daemon a Bitmap and get back the base64 the
+// protocol sends, so the JPEG codec lookup and the quality clamp live here once.
+internal static class ImageEncoder
+{
+    public static string Base64(Bitmap image, bool jpeg, int quality)
+    {
+        using (var ms = new MemoryStream())
+        {
+            if (jpeg)
+            {
+                using (var options = new EncoderParameters(1))
+                {
+                    options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)ClampQuality(quality));
+                    image.Save(ms, JpegCodec(), options);
+                }
+            }
+            else
+            {
+                image.Save(ms, ImageFormat.Png);
+            }
+            return Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
+        }
+    }
+
+    // The encoder refuses anything outside this range, so clamp rather than fail:
+    // a caller that asks for 200 still wants the picture.
+    public static int ClampQuality(int quality)
+    {
+        if (quality < 5) return 5;
+        return quality > 95 ? 95 : quality;
+    }
+
+    public static ImageCodecInfo JpegCodec()
+    {
+        foreach (ImageCodecInfo codec in ImageCodecInfo.GetImageEncoders())
+            if (codec.MimeType == "image/jpeg") return codec;
+        throw new Exception("No JPEG encoder");
     }
 }
 
@@ -2549,7 +2595,9 @@ internal static class WindowCapture
 
     // Throws with a user-facing message on failure so daemon mode can forward
     // it verbatim as an ERR payload.
-    public static string CaptureBase64(int pid, bool hasCrop, double xFrac, double yFrac, double wFrac, double hFrac)
+    // JPEG is only for a caller that has to fit a size limit (see tracking.rs):
+    // PNG keeps the outlined ESP boxes crisp.
+    public static string CaptureBase64(int pid, bool hasCrop, double xFrac, double yFrac, double wFrac, double hFrac, bool jpeg, int quality)
     {
         IntPtr hwnd = MainWindowOf(pid);
 
@@ -2576,11 +2624,7 @@ internal static class WindowCapture
                     image = CopyFromScreen(hwnd, hasCrop, xFrac, yFrac, wFrac, hFrac);
                 }
                 using (image)
-                using (var ms = new MemoryStream())
-                {
-                    image.Save(ms, ImageFormat.Png);
-                    return Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
-                }
+                    return ImageEncoder.Base64(image, jpeg, quality);
             }
             finally
             {
@@ -2828,26 +2872,7 @@ internal static class DesktopCapture
         {
             using (var g = Graphics.FromImage(bmp))
                 g.CopyFromScreen(x, y, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
-            using (var ms = new MemoryStream())
-            {
-                if (jpeg)
-                {
-                    ImageCodecInfo codec = null;
-                    foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
-                        if (c.MimeType == "image/jpeg") { codec = c; break; }
-                    if (codec == null) throw new Exception("No JPEG encoder");
-                    using (var options = new EncoderParameters(1))
-                    {
-                        options.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
-                        bmp.Save(ms, codec, options);
-                    }
-                }
-                else
-                {
-                    bmp.Save(ms, ImageFormat.Png);
-                }
-                return Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
-            }
+            return ImageEncoder.Base64(bmp, jpeg, quality);
         }
     }
 }

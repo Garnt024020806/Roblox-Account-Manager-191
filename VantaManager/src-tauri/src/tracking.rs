@@ -188,7 +188,7 @@ pub async fn capture_screen(
 ) -> Result<Shot, String> {
     let mut oversize = 0usize;
     let mut from_quality = 0u32;
-    for &quality in &SCREEN_QUALITY_LADDER {
+    for &quality in &QUALITY_LADDER {
         let shot = helper_image(
             app,
             state,
@@ -236,8 +236,10 @@ pub async fn capture_screen(
 /// leaves room for the multipart framing and the text line above the images.
 const WEBHOOK_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 
-/// Quality steps for a desktop shot, walked top-down until the image fits.
-const SCREEN_QUALITY_LADDER: [u32; 5] = [85, 70, 55, 40, 25];
+/// Quality steps for a JPEG re-shoot, walked top-down until the image fits.
+/// Shared by the desktop and the window path: the ladder describes what the
+/// encoder can do, not what was captured, so the two cannot drift apart.
+const QUALITY_LADDER: [u32; 5] = [85, 70, 55, 40, 25];
 
 /// What one image may cost when the message carries `count` of them, so a
 /// four-monitor send shares the budget rather than each claiming all of it.
@@ -360,6 +362,13 @@ pub async fn send_screen(
     Ok(sent)
 }
 
+/// How many images a window send will carry: one per outlined spot, or the whole
+/// window when the account has none. The budget is split over this, not over the
+/// account count, because three spots on one account is still three attachments.
+fn planned_images(shots: &[(String, String, Vec<(f64, f64, f64, f64)>)]) -> usize {
+    shots.iter().map(|(_, _, regions)| regions.len().max(1)).sum()
+}
+
 /// One webhook message holding several Roblox windows, each with its own
 /// outlined spots. A window that isn't running is reported, not fatal: the
 /// point of the bulk action is that the rest still arrive.
@@ -370,19 +379,20 @@ pub async fn send_windows(
     shots: &[(String, String, Vec<(f64, f64, f64, f64)>)],
 ) -> Result<Vec<String>, String> {
     validate_webhook_url(webhook_url)?;
+    let cap = budget_per_image(planned_images(shots));
     let mut images = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     for (id, label, regions) in shots {
         let before = images.len();
         if regions.is_empty() {
-            match capture_account_png(app, state, id, None).await {
-                Ok(bytes) => images.push(Shot::png(bytes)),
+            match capture_window_shot(app, state, id, label, None, cap).await {
+                Ok(shot) => images.push(shot),
                 Err(_) => skipped.push(label.clone()),
             }
         } else {
             for region in regions {
-                match capture_account_png(app, state, id, Some(*region)).await {
-                    Ok(bytes) => images.push(Shot::png(bytes)),
+                match capture_window_shot(app, state, id, label, Some(*region), cap).await {
+                    Ok(shot) => images.push(shot),
                     Err(_) => break,
                 }
             }
@@ -408,27 +418,101 @@ pub async fn send_windows(
     Ok(skipped)
 }
 
+fn running_pid(state: &AppState, account_id: &str) -> Result<u32, String> {
+    state
+        .account_pids
+        .lock()
+        .unwrap()
+        .get(account_id)
+        .copied()
+        .ok_or_else(|| "No running instance for this account".to_string())
+}
+
+/// The helper's `capture` line. Fractions are always sent - `0 0 1 1` is the
+/// whole window, measured against the same DWM frame rect the bare form uses, and
+/// the JPEG tail only exists on the fractional form of the protocol. '.' is the
+/// decimal separator because the helper parses these with the invariant culture.
+fn capture_command(pid: u32, region: Option<(f64, f64, f64, f64)>, jpeg: Option<u32>) -> String {
+    let (x, y, w, h) = region.unwrap_or((0.0, 0.0, 1.0, 1.0));
+    let mut cmd = format!("capture|{}|{}|{}|{}|{}", pid, x, y, w, h);
+    if let Some(quality) = jpeg {
+        cmd.push_str("|jpg|");
+        cmd.push_str(&quality.to_string());
+    }
+    cmd
+}
+
+/// One account window, kept inside the share of the message it was given.
+///
+/// PNG goes first: `PrintWindow` output is outlined text over flat UI, which is
+/// where PNG wins, and shrinking that to JPEG to save bytes trades the one thing
+/// the pictures are for. The ladder only runs when the PNG is over budget, so the
+/// common send stays exactly as it was. A window that still does not fit is
+/// logged and refused rather than posted as a file Discord will drop.
+pub async fn capture_window_shot(
+    app: &AppHandle,
+    state: &AppState,
+    account_id: &str,
+    label: &str,
+    region: Option<(f64, f64, f64, f64)>,
+    max_bytes: usize,
+) -> Result<Shot, String> {
+    let pid = running_pid(state, account_id)?;
+    let shot = helper_image(app, state, &capture_command(pid, region, None), false).await?;
+    if shot.bytes.len() <= max_bytes {
+        return Ok(shot);
+    }
+    let mut oversize = shot.bytes.len();
+    for &quality in &QUALITY_LADDER {
+        let retry =
+            helper_image(app, state, &capture_command(pid, region, Some(quality)), true).await?;
+        if retry.bytes.len() <= max_bytes {
+            crate::native::emit_log(
+                app,
+                "info",
+                "webhook",
+                &format!(
+                    "{} was {} MB as PNG, re-shot at quality {} and came back {} MB.",
+                    label,
+                    mb(oversize),
+                    quality,
+                    mb(retry.bytes.len())
+                ),
+                None,
+            );
+            return Ok(retry);
+        }
+        oversize = retry.bytes.len();
+    }
+    crate::native::emit_log(
+        app,
+        "warn",
+        "webhook",
+        &format!(
+            "{} is still {} MB at the lowest quality, past the {} MB one image may take in this message, so it was not sent.",
+            label,
+            mb(oversize),
+            mb(max_bytes)
+        ),
+        None,
+    );
+    Err("The window is too big for the message even at the lowest quality".to_string())
+}
+
 pub async fn capture_account_png(
     app: &AppHandle,
     state: &AppState,
     account_id: &str,
     region: Option<(f64, f64, f64, f64)>,
 ) -> Result<Vec<u8>, String> {
-    let pid = state
-        .account_pids
-        .lock()
-        .unwrap()
-        .get(account_id)
-        .copied()
-        .ok_or_else(|| "No running instance for this account".to_string())?;
-
-    let cmd = match region {
-        // Always '.' as the decimal separator; the helper parses these with
-        // the invariant culture to match.
-        Some((x, y, w, h)) => format!("capture|{}|{}|{}|{}|{}", pid, x, y, w, h),
-        None => format!("capture|{}", pid),
-    };
-    let b64 = crate::helper::call(app, state, &cmd, crate::helper::CAPTURE_TIMEOUT).await?;
+    let pid = running_pid(state, account_id)?;
+    let b64 = crate::helper::call(
+        app,
+        state,
+        &capture_command(pid, region, None),
+        crate::helper::CAPTURE_TIMEOUT,
+    )
+    .await?;
 
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -527,16 +611,15 @@ pub async fn capture_and_send(
     // Checked before capturing, not just before sending: no point taking a
     // screenshot we're not allowed to deliver.
     validate_webhook_url(webhook_url)?;
+    let cap = budget_per_image(if regions.is_empty() { 1 } else { regions.len() });
     let mut images = Vec::new();
     if regions.is_empty() {
-        images.push(Shot::png(
-            capture_account_png(app, state, account_id, None).await?,
-        ));
+        images.push(capture_window_shot(app, state, account_id, username, None, cap).await?);
     } else {
         for region in regions {
-            images.push(Shot::png(
-                capture_account_png(app, state, account_id, Some(region)).await?,
-            ));
+            images.push(
+                capture_window_shot(app, state, account_id, username, Some(region), cap).await?,
+            );
         }
     }
     let content = format!(
@@ -733,14 +816,14 @@ mod tests {
     #[test]
     fn the_quality_ladder_starts_where_a_normal_send_does() {
         assert_eq!(
-            SCREEN_QUALITY_LADDER[0], 85,
+            QUALITY_LADDER[0], 85,
             "the first rung is what a screen send used before it could retry"
         );
-        for pair in SCREEN_QUALITY_LADDER.windows(2) {
-            assert!(pair[1] < pair[0], "{:?} must step down", SCREEN_QUALITY_LADDER);
+        for pair in QUALITY_LADDER.windows(2) {
+            assert!(pair[1] < pair[0], "{:?} must step down", QUALITY_LADDER);
         }
         assert!(
-            *SCREEN_QUALITY_LADDER.last().unwrap() >= 5,
+            *QUALITY_LADDER.last().unwrap() >= 5,
             "the helper clamps quality at 5, so a rung below it would be a wasted grab"
         );
     }
@@ -750,5 +833,52 @@ mod tests {
         assert_eq!(mb(8 * 1024 * 1024), "8.0");
         assert_eq!(mb(1024 * 1024 / 2), "0.5");
         assert_eq!(mb(0), "0.0", "nothing is rounded up into claiming a megabyte");
+    }
+
+    #[test]
+    fn the_window_command_carries_fractions_and_the_jpeg_tail_only_when_asked() {
+        // Whole window, no encoder asked for: still the fractional form, because
+        // 0 0 1 1 is the same rect (measured byte-identical against the bare
+        // "capture|pid") and the tail has nowhere else to sit.
+        assert_eq!(capture_command(4321, None, None), "capture|4321|0|0|1|1");
+        assert_eq!(
+            capture_command(4321, None, Some(55)),
+            "capture|4321|0|0|1|1|jpg|55"
+        );
+        assert_eq!(
+            capture_command(7, Some((0.1, 0.25, 0.5, 1.0)), Some(25)),
+            "capture|7|0.1|0.25|0.5|1|jpg|25",
+            "the helper reads doubles with the invariant culture, so a comma here would break the parse"
+        );
+        assert!(
+            !capture_command(7, Some((0.25, 0.0, 1.0, 1.0)), None).contains(','),
+            "a locale decimal comma would be read as a field separator"
+        );
+    }
+
+    #[test]
+    fn the_window_budget_is_split_over_images_not_accounts() {
+        let shot = |regions: usize| {
+            (
+                "id".to_string(),
+                "account".to_string(),
+                (0..regions)
+                    .map(|i| (0.0, i as f64 / 4.0, 1.0, 0.25))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(planned_images(&[]), 0);
+        assert_eq!(planned_images(&[shot(0)]), 1, "no spots is one whole window");
+        assert_eq!(planned_images(&[shot(3)]), 3);
+        assert_eq!(
+            planned_images(&[shot(0), shot(2), shot(3)]),
+            6,
+            "two accounts with five spots between them are six attachments, not two"
+        );
+        assert_eq!(
+            budget_per_image(planned_images(&[shot(0), shot(3)])),
+            8 * 1024 * 1024 / 4,
+            "each of four images may take a quarter of the message"
+        );
     }
 }
